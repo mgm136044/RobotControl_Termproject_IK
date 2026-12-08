@@ -3,11 +3,20 @@
 # 표시된 [보정] 값은 실물에서 calib_homography.py 결과로 채운다.
 
 robot:
-  port: /dev/ttyACM0          # [환경] ls /dev/ttyACM*
-  id: my_so101                # [환경] lerobot-calibrate 때 쓴 --robot.id (캘리브레이션 파일명)
+  # [환경] 로봇 USB 포트. 추측해서 넣지 말고 확인할 것
+  #   맥:     lerobot-find-port  (USB 뽑았다 꽂으면 바뀌는 /dev/tty.usbmodem... 이 로봇)  또는  ls /dev/tty.usbmodem*
+  #   리눅스: ls /dev/ttyACM*   (원래 값 /dev/ttyACM0)
+  #   비워 두면(null) 로봇 연결 시 이 안내와 함께 멈춤
+  port: null
+  # [환경] lerobot-calibrate 때 쓴 --robot.id (캘리브레이션 파일명)
+  #   LeRobot 0.6.0: ~/.cache/huggingface/lerobot/calibration/robots/so_follower/<id>.json 이 있어야 함
+  #   우리 맥 로봇 PC 의 기존 캘리브레이션 파일 이름이 follower1 -> 기본값 follower1
+  id: follower1
 
 camera:
-  index: 0                    # [환경] 바구니 위 고정 카메라. 숫자 또는 /dev/video2 같은 경로
+  # [환경] 바구니 위 고정 카메라. 숫자 또는 /dev/video2 같은 경로
+  #   맥: lerobot-find-cameras opencv  로 번호 확인 (10/28 우리 맥 기록: 0=위 카메라, 1=손목. 다시 확인할 것)
+  index: 0
   width: 640                 # 받은 탑뷰 사진과 동일 (LeRobot 녹화 설정)
   height: 480
   exposure: null              # 조명 흔들리면 숫자로 고정 (예: 150)
@@ -21,6 +30,8 @@ kinematics:
   tool_offset: [0.0, 0.0, 0.0]  # 툴 프레임 기준 집는 점 미세조정 (m)
   max_tilt_deg: 45              # 집기/놓기 높이에서 수직으로 안 닿을 때 기울일 최대 각도
   max_tilt_transit_deg: 70      # 공중(나르는 높이)에서는 많이 기울여도 됨
+  wall_aware_roll: true         # 벽 가까운 큐브: 집게 닫힘 방향을 가까운 벽과 평행하게 (geometry.basket_corners_xy 가 있어야 동작)
+  wall_near_m: 0.04             # 큐브 중심이 벽에서 이 거리 안이면 위 규칙 적용
 
 motion:
   z_grasp: 0.020        # [보정] 집는 높이 (calib_homography 가 출력하는 평균 z)
@@ -30,18 +41,49 @@ motion:
   dx: 0.0               # [보정] 집기 위치 보정 (m) - 실제 10회 평균 오차의 반대 부호
   dy: 0.0
   acceleration: 60      # STS3215 Acceleration (0=제한없음, 클수록 빠름 1~254)  -> 속도튜닝
+                        #   참고: LeRobot 은 연결 시 254 로 설정함. 시뮬레이션상 60 -> 254 면 큐브당 약 3.1 -> 1.9 s (실물 미검증, 정확도 확인 후 올릴 것)
   velocity: 0           # Goal_Velocity (0=최대)
   tol_transit: 6.0      # 허공 이동 도달 판정 (deg) - 크게 하면 빨라짐
   tol_fine: 1.5         # 하강/집기 직전 도달 판정 (deg)
+                        #   참고: P=16 서보가 부하로 1.5도 안에 못 들어가면 매번 move_timeout(3 s) 를 다 씀 -> 실물에서 확인 후 2~3 검토
   move_timeout: 3.0
   skip_approach: false  # true: 접근점 생략하고 나르는 높이에서 바로 하강 (빠름, 덜 정확)
   gripper_open: 45      # [보정] 0(닫힘)~100(열림). 큐브(2.5cm)보다 조금 넓게
   gripper_close: 0
   gripper_close_wait: 0.30
+  grasp_check: fixed    # fixed: close_wait 후 1회 읽기 (원래 동작) | settle: 그리퍼 값이 멈출 때까지 읽기 (아래 3개)
+                        #   참고: 시뮬레이션상 acc 60 에서는 빈손이어도 0.30 s 뒤 값이 아직 grasp_min 보다 큼 (들어올린 뒤 2차 확인에서 걸러짐)
+  gripper_settle_eps: 0.5     # settle: 30 ms 사이 변화가 이보다 작으면 멈춘 것으로 봄
+  gripper_settle_min: 0.10    # settle: 최소 대기 (s)
+  gripper_settle_max: 0.60    # settle: 최대 대기 (s)
   gripper_open_wait: 0.10
   grasp_min: 6          # [보정] 닫은 뒤 그리퍼 값이 이보다 크면 '큐브 잡힘'
   max_retries: 2
-  reshoot_after_place: false   # true: 매번 놓은 뒤 재촬영 (큐브가 밀렸을 때 안전)
+  reshoot_after_place: false   # (legacy 모드 전용) true: 매번 놓은 뒤 재촬영. instance 모드는 task.reshoot 사용
+
+# ===== 작업 방식 =====
+task:
+  mode: instance        # instance: 큐브 '개체' 단위 (같은 색 여러 개, 9개 대응) | legacy: 원래 방식 (색마다 1개, 5개)
+  n_cubes: 5            # 옮길 개수. 5 | 9 | 0(= 바구니가 빌 때까지, 놓을 자리 수가 상한)
+  reshoot: every        # every: 놓을 때마다 재촬영 (기본) | on_fail: 실패했을 때만 재촬영 (목록만 관리)
+                        #   비용: 재촬영 1회 = 프레임 읽기 약 0.12~0.16 s(flush 3, 25 fps) + 검출 2~10 ms
+                        #   9개면 약 1.1~1.4 s 추가. 대신 집다가 옆 큐브를 밀었을 때 헛집기(1회 약 3~5 s) 를 막음
+  match_dist: 0.02      # 재촬영 결과를 기존 목록과 짝짓는 거리 (m)
+  max_empty_shots: 3    # 남은 큐브가 안 보일 때 홈에서 다시 찍는 최대 횟수
+
+# ===== 검출기 =====
+detector:
+  backend: hsv          # hsv (기본, 12/10) | yolo | hybrid.  yolo 가 실패하면 자동으로 HSV 사용
+  fallback: true        # YOLO 로드/추론 실패, 검출 수 부족 시 HSV 로 대체
+  yolo:
+    weights: models/cubes_yolo.onnx   # 레포에 넣지 않음 (train_yolo.py 결과를 여기에 복사)
+    runtime: auto       # auto(.onnx->onnxruntime, .pt->PyTorch) | onnx | torch
+    device: auto        # torch 용: auto(mps 있으면 mps) | mps | cpu
+    onnx_provider: coreml   # onnx 용: coreml (맥 실측 약 5 ms) | cpu (약 11 ms)
+    conf: 0.35
+    iou: 0.5
+    imgsz: 640
+    angle_s_min: 60     # 박스 안 큐브 마스크(채도) 최소값 -> 회전각 계산
 
 # 촬영 자세: 카메라가 바구니를 볼 때 팔이 가리지 않는 자세 (모터 deg). --teach 로 측정
 # 아래 값은 URDF 상 툴이 베이스 앞 16cm, 높이 11cm 에 오는 자세 (반드시 실물 확인 후 --teach 값으로 교체)
@@ -55,6 +97,18 @@ place_slots:
   - [0.24, -0.16]
   - [0.22, -0.20]
 place_yaw: null         # 놓을 때 집게 방향 (deg). null = 집을 때 손목 각도 유지 (손목 회전 시간 절약)
+
+# 9개 대비 놓을 자리: A4 안 3x3 격자 (instance 모드에서 사용. legacy 모드는 위 place_slots)
+place_grid:
+  use: true
+  a4_corners_xy: []       # [보정] --teach 로 잰 A4 네 꼭짓점 [x, y] (m). 넣으면 격자 중심을 자동으로 정함
+  center_xy: [0.239, -0.128]   # a4_corners_xy 가 비었을 때 격자 중심. 12/08 사진 추정 배치 기준 (실측 후 교체)
+  yaw_deg: 0
+  rows: 3
+  cols: 3
+  pitch: 0.05             # 큐브 2.5 cm + 틈 2.5 cm (근거: slots.py 설명)
+  edge_margin: 0.03       # 큐브 중심 ~ A4 가장자리 최소 거리
+  fill_from_xy: [0.25, 0.25]   # 바구니 쪽 기준점. 여기서 가까운 자리부터 채움 (basket_corners_xy 가 있으면 그 중심)
 
 geometry:
   # 바구니 안쪽 네 구석 [x, y] (m). --teach 로 측정 후 python kinematics.py --reach 로 도달 확인

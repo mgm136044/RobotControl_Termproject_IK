@@ -11,9 +11,17 @@ ARM_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wris
 ALL_JOINTS = ARM_JOINTS + ["gripper"]
 
 
+# LeRobot 버전별 모듈 위치
+#   최신(0.6.0 에서 확인): lerobot.robots.so_follower  (SO101Follower = SOFollower, SO101FollowerConfig = SOFollowerRobotConfig)
+#   예전 버전            : lerobot.robots.so101_follower
+#   더 예전 버전         : lerobot.common.robots.so101_follower
+FOLLOWER_MODULES = ("lerobot.robots.so_follower", "lerobot.robots.so101_follower",
+                    "lerobot.common.robots.so101_follower")
+
+
 def _import_follower():
     errs = []
-    for mod in ("lerobot.robots.so101_follower", "lerobot.common.robots.so101_follower"):
+    for mod in FOLLOWER_MODULES:
         try:
             m = __import__(mod, fromlist=["SO101Follower", "SO101FollowerConfig"])
             return m.SO101Follower, m.SO101FollowerConfig
@@ -23,7 +31,12 @@ def _import_follower():
 
 
 class Robot:
-    def __init__(self, port: str, robot_id: str = "my_so101", calibrate: bool = False):
+    def __init__(self, port: str, robot_id: str = "follower1", calibrate: bool = False):
+        # robot_id: lerobot-calibrate 때 쓴 --robot.id. 캘리브레이션 파일
+        #   ~/.cache/huggingface/lerobot/calibration/robots/so_follower/<id>.json  (0.6.0 기준 경로) 이 있어야 함
+        if not port:
+            raise RuntimeError("config.yaml robot.port 가 비어 있음. 맥: lerobot-find-port 또는 ls /dev/tty.usbmodem* , "
+                               "리눅스: ls /dev/ttyACM* 로 확인해서 넣으세요")
         Follower, Cfg = _import_follower()
         try:
             cfg = Cfg(port=port, id=robot_id, use_degrees=True, cameras={})
