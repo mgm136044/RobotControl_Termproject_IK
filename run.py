@@ -148,8 +148,17 @@ class Mover:
         except Exception as e:  # noqa: BLE001
             print("[halt]", e)
 
+    @property
+    def q_plan(self):
+        """다음 계획을 시작할 자세: 아직 안 한 '놓은 뒤 올라가기'(pending)가 있으면 그 끝."""
+        return np.asarray(self.pending[-1], float) if getattr(self, "pending", None) else self.q
+
     def follow(self, qs, grip=None, tol=None, timeout=None):
-        """관절 경로(qs, rad)를 사다리꼴 속도로 50Hz 스트리밍. 추종 오차가 크게 지속되면 정지 후 Abort."""
+        """관절 경로(qs, rad)를 사다리꼴 속도로 50Hz 스트리밍. 추종 오차가 크게 지속되면 정지 후 Abort.
+        미뤄 둔 경로(pending: 놓은 뒤 올라가기)가 있으면 앞에 붙여 멈추지 않고 한 번에 간다."""
+        if getattr(self, "pending", None):
+            qs = list(self.pending) + list(qs)
+            self.pending = None
         robot, kin = self.robot, self.kin
         P = [self._arm(robot.read())] + [np.array(list(kin.q_to_motor(q).values())) for q in qs]
         seg = np.array([np.abs(P[i + 1] - P[i]).max() for i in range(len(P) - 1)])
@@ -235,7 +244,7 @@ class Mover:
     def goto_motor(self, motor: dict, grip=None, check=True):
         q = self.kin.motor_to_q(motor)
         if check:
-            self.check(self.q, [q], False, "자세 이동")
+            self.check(self.q_plan, [q], False, "자세 이동")
         self.follow([q], grip=motor.get("gripper") if grip is None else grip, timeout=self.m["move_timeout"] + 2)
 
 
@@ -286,15 +295,40 @@ def shoot(cam, H, ccfg, cfg, tag, img=None, det: Detector | None = None):
     return dets
 
 
-def find_basket(img, H, cfg, ccfg, walls):
-    """위 카메라 화면에서 바구니 테두리를 찾아 (벽, 인식 영역)을 갱신. 못 찾으면 받은 것을 그대로 돌려줌."""
+def rim_ok(r, g):
+    """찾은 테두리가 그럴듯한지 (geometry.rim_max_angle_deg, rim_mag_range 가 있을 때만 검사)."""
+    if r is None:
+        return False
+    rim = np.asarray(r["rim_xy"], float)
+    ang = abs(math.degrees(math.atan2(*(rim[1] - rim[0])[::-1])))
+    ang = min(ang, 180 - ang)
+    if g.get("rim_max_angle_deg") is not None and ang > g["rim_max_angle_deg"]:
+        print(f"[주의] 바구니 테두리가 {ang:.0f}도 돌아가 보임 -> 이 화면은 버림")
+        return False
+    lo, hi = g.get("rim_mag_range") or (0, 9)
+    if r.get("mag_measured") and not lo <= r["mag"] <= hi:
+        print(f"[주의] 테두리 배율 {r['mag']:.3f} 가 범위 밖 -> 이 화면은 버림")
+        return False
+    return True
+
+
+def find_basket(img, H, cfg, ccfg, walls, cam=None):
+    """위 카메라 화면에서 바구니 테두리를 찾아 (벽, 인식 영역)을 갱신. 못 찾으면 받은 것을 그대로 돌려줌.
+    cam 을 주면 이상한 결과(rim_ok 실패)일 때 새 화면으로 3번까지 다시 찾는다."""
     g = cfg.get("geometry") or {}
     if not g.get("rim_from_camera"):
         return walls, ccfg
     try:
         import basket_vision as bv
         bv.WHITE_DESK = bool(g.get("rim_white_desk"))
-        r = bv.detect_rim(img, H, tuple(g.get("basket_size", (0.435, 0.29))), inset=0.0, mag=g.get("rim_mag"))
+        for k in range(4 if cam is not None else 1):
+            if k:
+                time.sleep(0.15)
+                img = cam.read()
+            r = bv.detect_rim(img, H, tuple(g.get("basket_size", (0.435, 0.29))), inset=0.0, mag=g.get("rim_mag"))
+            if rim_ok(r, g):
+                break
+            r = None
         if r is None:
             print("[주의] 화면에서 바구니 테두리를 못 찾음 -> 저장된 벽 위치 사용")
             return walls, ccfg
@@ -436,15 +470,20 @@ def plan_place(mv: Mover, q0, slot):
     return over, down, up
 
 
-def pick(mv: Mover, plan, hover=False, servo=None, color=None):
+def pick(mv: Mover, plan, hover=False, servo=None, color=None, during_close=None):
     """servo(WristServo)가 있으면: 큐브 위 pre_height 까지만 계획대로 내려가고, 그 뒤는 손목 카메라로 보면서 맞춘다."""
     m = mv.m
     over, down, up = plan
     tm = mv.tm = {}
     t0 = time.perf_counter()
-    mv.follow(over, grip=m["gripper_open"])
-    tm["가기"] = time.perf_counter() - t0
-    t0 = time.perf_counter()
+    blend = servo is not None and m.get("blend_descent")   # 큐브 위에서 멈추지 않고 바로 추종 시작 높이까지 이어서 내려감
+    if blend and mv.walls is not None:                     # 모서리를 깎으며 내려가므로 벽에서 먼 큐브만 (Fable 검토: 벽 8cm 안은 멈춘 뒤 내려감)
+        gxy = mv.tool(down[-1])
+        blend = float(mv.walls._dist_xy(gxy[None, :])[0]) >= m.get("blend_descent_min_wall", 0.08)
+    if not blend:
+        mv.follow(over, grip=m["gripper_open"])
+        tm["가기"] = time.perf_counter() - t0
+        t0 = time.perf_counter()
     if servo is not None:
         from wrist_servo import learned_offset, log_offset
         goal = mv.tool(down[-1])
@@ -453,12 +492,18 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
         z_min = sc.get("z_min", 0.012)
         off = learned_offset(goal[0], goal[1]) if sc.get("use_learned_offset", True) else np.zeros(3)
         start = np.array([goal[0] + off[0], goal[1] + off[1], max(goal[2] + off[2], z_min) + pre])    # 지난 추종들이 고친 만큼 미리 보정
+        q_from = np.asarray(over[-1], float) if blend else mv.q
         try:
-            path = mv.line(mv.q, start, step=0.01)
-            mv.check(mv.q, path, False, "추종 시작 위치")
+            path = mv.line(q_from, start, step=0.01)
+            mv.check(q_from, path, False, "추종 시작 위치")
         except ReachError:
-            path = mv.line(mv.q, (goal[0], goal[1], m["z_grasp"] + pre), step=0.01)
-        mv.follow(path, tol=sc.get("step_tol_deg", 2.5), timeout=1.0)      # 팔이 멈춘 뒤에 첫 화면을 봄
+            path = mv.line(q_from, (goal[0], goal[1], m["z_grasp"] + pre), step=0.01)
+        if blend:
+            mv.follow(list(over) + list(path), grip=m["gripper_open"], tol=sc.get("step_tol_deg", 2.5), timeout=1.0)
+            tm["가기"] = time.perf_counter() - t0
+            t0 = time.perf_counter()
+        else:
+            mv.follow(path, tol=sc.get("step_tol_deg", 2.5), timeout=1.0)      # 팔이 멈춘 뒤에 첫 화면을 봄
         found = servo.descend(mv, z_min, color=color)
         st = getattr(servo, "tm", None)
         if st and st["n"]:
@@ -511,12 +556,24 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
     tm["맞추기"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     shots = []
+    overlap = m.get("overlap_close")                       # 닫히기를 기다리는 동안 다음 계획을 계산 (팔이 서 있는 시간에 계산하지 않게)
     if servo is not None:                                  # 닫기 직전·직후 손목 화면 저장 (빈손으로 닫힌 원인 확인용)
-        shots.append(servo.cam.read())
-    g = mv.robot.gripper(m["gripper_close"], wait=m["gripper_close_wait"])
+        shots.append(servo.cam.peek() if overlap else servo.cam.read())
+    if overlap:
+        t_c = time.perf_counter()
+        mv.robot.gripper(m["gripper_close"])
+        if during_close is not None:
+            try:
+                during_close(up[-1])
+            except Exception as e:  # noqa: BLE001
+                print(f"    [미리 계획 실패: {e}]")
+        time.sleep(max(0.0, m["gripper_close_wait"] - (time.perf_counter() - t_c)))
+        g = mv.robot.read()["gripper"]
+    else:
+        g = mv.robot.gripper(m["gripper_close"], wait=m["gripper_close_wait"])
     if servo is not None:
         try:
-            shots.append(servo.cam.read())
+            shots.append(servo.cam.peek() if overlap else servo.cam.read())
             Tz = mv.kin.fk_motor(mv.robot.read())
             d = HERE / "logs" / "img"
             d.mkdir(parents=True, exist_ok=True)
@@ -536,10 +593,13 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
     return ok, g
 
 
-def place(mv: Mover, slot):
+def place(mv: Mover, slot, plan=None):
     m = mv.m
     try:
-        over, down, up = plan_place(mv, mv.q, slot)    # 실제 위치에서 다시 계획
+        if plan is not None and plan_start_ok(mv, plan):
+            over, down, up = plan                          # 닫는 동안 미리 계산한 것 (출발 자세가 같을 때만)
+        else:
+            over, down, up = plan_place(mv, mv.q, slot)    # 실제 위치에서 다시 계획
     except ReachError as e:
         # 먼 큐브는 낮게 들려 있어 A4 로 바로 가면 벽에 걸림 -> 바구니 안쪽 위(나르는 높이)를 거쳐서 감
         plan, via = None, None
@@ -559,10 +619,29 @@ def place(mv: Mover, slot):
             raise Abort(f"큐브를 든 채 놓기 경로가 막힘: {e}") from e
         mv.follow(via)
         over, down, up = plan
-    mv.follow(over)
-    mv.follow(down, tol=m.get("tol_release", 3.0), timeout=0.5)      # 종이 가까이 내린 뒤 놓음 (높이서 놓으면 튕겨 나감)
+    if m.get("blend_place"):                               # 종이 위에서 멈추지 않고 이어서 내려감 (종이 쪽은 벽이 없음)
+        mv.follow(list(over) + list(down), tol=m.get("tol_release", 3.0), timeout=0.5)
+    else:
+        mv.follow(over)
+        mv.follow(down, tol=m.get("tol_release", 3.0), timeout=0.5)      # 종이 가까이 내린 뒤 놓음 (높이서 놓으면 튕겨 나감)
     mv.robot.gripper(m["gripper_open"], wait=m["gripper_open_wait"])
-    mv.follow(up)
+    if m.get("blend_next"):
+        mv.pending = list(up)                              # 올라가기는 다음 이동 앞에 붙여서 한 번에 (다음 큐브로 멈추지 않고 이어 감)
+    else:
+        mv.follow(up)
+
+
+def plan_start_ok(mv: Mover, plan, tol=1e-6):
+    """미리 계산한 놓기 경로가 지금 자세(mv.q)에서 출발하는 것인지."""
+    return getattr(plan, "q0", None) is not None and np.allclose(plan.q0, mv.q, atol=tol)
+
+
+class Planned(tuple):
+    """(over, down, up) + 출발 자세 q0."""
+    def __new__(cls, parts, q0):
+        o = super().__new__(cls, parts)
+        o.q0 = np.asarray(q0, float)
+        return o
 
 
 def order_nearest(dets, start_xy):
@@ -676,7 +755,10 @@ def main():
     log = TrialLog(cfg["logging"]["trials_csv"])
     robot.set_motion_params(acceleration=m.get("acceleration"), velocity=m.get("velocity"))
     robot.torque(True)
-    walls, ccfg = find_basket(cam.read(), H, cfg, ccfg, walls)      # 팔이 휴식 자세일 때(바구니를 가리지 않음) 테두리 찾기
+    walls, ccfg = find_basket(cam.read(), H, cfg, ccfg, walls, cam=cam)      # 팔이 휴식 자세일 때(바구니를 가리지 않음) 테두리 찾기
+    if walls is None and (cfg.get("geometry") or {}).get("require_walls"):
+        robot.torque(False)
+        raise SystemExit("바구니 테두리를 못 찾아 벽 검사를 할 수 없음 -> 안전을 위해 시작하지 않음 (바구니 위치·조명 확인 후 다시)")
     mv = Mover(robot, kin, cfg, walls, slow=args.slow)
     print(walls.describe() if walls else "[주의] 벽 정보 없음 -> 벽 충돌 검사 안 함")
     print(f"속도 상한 {mv.vmax:.0f}도/s, 가속 {mv.amax:.0f}도/s^2" + (" (--slow)" if args.slow else ""))
@@ -716,6 +798,7 @@ def main():
               ", ".join(f"{c}({v[0]:.3f},{v[1]:.3f},{v[2]:.0f}d)" for c, v in dets.items()))
         done, tries, slot_i, shots = [], {c: 0 for c in COLOR_ORDER}, 0, 1
         servo_fail = {}
+        ahead = {}                                         # 닫는 동안 미리 계산한 계획 (motion.overlap_close)
         cur_xy = (0.2, 0.0)
         while slot_i < min(n_target, len(slots)):
             todo = {c: v for c, v in dets.items() if c not in done and tries[c] <= m["max_retries"]}
@@ -746,12 +829,16 @@ def main():
             try:
                 others = [(v[0], v[1]) for k, v in dets.items() if k != c and k not in done]
                 t_plan = time.perf_counter()
-                mv.turn_skip = servo_fail.get(c, 0) if (cfg.get("task") or {}).get("retry_turn") else 0
-                plan = plan_pick(mv, mv.q, x, y, yaw, hover=args.hover, others=others)
-                mv.turn_skip = 0
+                pre = ahead.pop("next", None)
+                if pre is not None and pre[0] == (c, x, y, yaw) and np.allclose(pre[2], mv.q_plan, atol=1e-6):
+                    plan = pre[1]                          # 앞 큐브를 닫는 동안 미리 계산한 계획
+                else:
+                    mv.turn_skip = servo_fail.get(c, 0) if (cfg.get("task") or {}).get("retry_turn") else 0
+                    plan = plan_pick(mv, mv.q_plan, x, y, yaw, hover=args.hover, others=others)
+                    mv.turn_skip = 0
+                    if not args.hover:
+                        plan_place(mv, plan[2][-1], slots[slot_i])     # 놓기까지 미리 확인
                 t_plan = time.perf_counter() - t_plan
-                if not args.hover:
-                    plan_place(mv, plan[2][-1], slots[slot_i])     # 놓기까지 미리 확인
             except ReachError as e:
                 print(f"  {c}: 건너뜀 - {e}")
                 try:
@@ -768,7 +855,27 @@ def main():
                 continue
             import live
             live.get().status(status="going to cube", cube=c, line=f"--- {c} at ({x:.3f},{y:.3f}) try {tries[c]}")
-            ok, g = pick(mv, plan, hover=args.hover, servo=servo, color=c)
+            def during_close(up_end, c=c, slot_i=slot_i):
+                """닫히는 0.3초 동안: 이 큐브를 놓을 경로와, 성공했을 때 다음 큐브를 집을 경로를 미리 계산."""
+                if args.hover or not m.get("overlap_close"):
+                    return
+                pp = Planned(plan_place(mv, up_end, slots[slot_i]), up_end)
+                ahead["place"] = pp
+                rest = {k: v for k, v in dets.items() if k not in done and k != c and tries[k] <= m["max_retries"]}
+                if rest and slot_i + 1 < min(n_target, len(slots)):
+                    c2 = order_nearest(rest, slots[slot_i])[0]
+                    x2, y2, yaw2 = rest[c2]
+                    x2, y2 = x2 + m["dx"], y2 + m["dy"]
+                    q2 = np.asarray(pp[2][-1], float)       # 이 큐브를 놓고 올라간 자세 = 다음 계획의 출발점
+                    try:
+                        others2 = [(v[0], v[1]) for k, v in rest.items() if k != c2]
+                        p2 = plan_pick(mv, q2, x2, y2, yaw2, others=others2)
+                        ahead["next"] = ((c2, x2, y2, yaw2), p2, q2)
+                    except ReachError:
+                        pass
+
+            ahead.clear()
+            ok, g = pick(mv, plan, hover=args.hover, servo=servo, color=c, during_close=during_close)
             if not ok and g < 0:                           # 닫아 보지도 못함 (추종 포기: 벽에 막힘 등) -> 다음 시도는 손목 방향을 바꿔서
                 servo_fail[c] = servo_fail.get(c, 0) + 1
             live.get().status(status="grasped -> placing" if ok else "grasp failed", result=None if ok else f"{c}: FAIL (grip {g:.1f})")
@@ -778,7 +885,7 @@ def main():
                 continue
             if ok:
                 t_pl = time.perf_counter()
-                place(mv, slots[slot_i])
+                place(mv, slots[slot_i], plan=ahead.pop("place", None))
                 print("    시간: 계획 %.1f | " % t_plan + " | ".join(f"{k} {v:.1f}" for k, v in getattr(mv, "tm", {}).items()) + " | 놓기 %.1f s" % (time.perf_counter() - t_pl))
                 live.get().status(status="placed", result=f"{c}: OK (slot {slot_i})")
                 slot_i += 1
