@@ -244,7 +244,7 @@ class WristServo:
     def __init__(self, cfg, cam, det: WristDetector | None = None):
         self.c = (cfg.get("servo") or {})
         self.cam = cam
-        self.det = det or WristDetector(backend=self.c.get("detector", "auto"))
+        self.det = det or WristDetector(weights=HERE / self.c.get("weights", "models/wrist_yolo.pt"), backend=self.c.get("detector", "auto"))
         d = load_servo()
         t = (d.get("target") or {}).get(self.det.name)
         if not t:
@@ -292,6 +292,7 @@ class WristServo:
         except Exception:  # noqa: BLE001
             pass
         last = None
+        prev_e = None
         prev = None                                          # (오차, 실제 툴 자세) 직전 값
         for it in range(max_iter):
             b, img = self.see(color, last)
@@ -322,6 +323,9 @@ class WristServo:
             if np.linalg.norm(e[:2]) < tol_px and abs(e[2]) < tol_s:
                 mv.follow([mv.q], tol=mv.m["tol_fine"], timeout=0.5)     # 닫기 전에만 정밀 정지
                 return True
+            if prev_e is not None and float(prev_e[:2] @ e[:2]) < 0 and np.linalg.norm(e[:2]) > 0.5 * np.linalg.norm(prev_e[:2]):
+                gain *= 0.5                                  # 목표를 지나쳐 반대편으로 넘어감(진동) -> 걸음을 줄임 (12/09 빨강)
+            prev_e = e
             step = gain * step
             n = np.linalg.norm(step)
             if n > max_step:

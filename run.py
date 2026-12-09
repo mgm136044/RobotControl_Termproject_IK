@@ -308,6 +308,21 @@ def flat_roll(mv: Mover, q0, x, y, z, yaw):
     return best[1]
 
 
+def lift_path(mv: Mover, q, holding, what="들어올리기"):
+    """지금 자리에서 나르는 높이로 올라가는 길. 먼 큐브는 수직으로 다 못 올라가므로(팔 길이) 낮게, 또는 몸 쪽으로 당기며 올라간다."""
+    p = mv.tool(q)
+    zc = mv.m["z_carry"]
+    first = None
+    for target in ((p[0], p[1], zc), (p[0], p[1], zc - 0.025), (p[0] * 0.9, p[1] * 0.9, zc), (p[0] * 0.8, p[1] * 0.8, zc), (p[0], p[1], zc - 0.045)):
+        try:
+            path = mv.line(q, target, step=0.01)
+            mv.check(q, path, holding, what)
+            return path
+        except ReachError as e:
+            first = first or e
+    raise first
+
+
 def plan_pick(mv: Mover, q0, x, y, yaw, hover=False, others=()):
     """큐브 위(나르는 높이) -> 수직 하강 -> 수직 상승. 벽 검사까지 통과해야 반환 (실패 시 ReachError)."""
     m = mv.m
@@ -315,15 +330,14 @@ def plan_pick(mv: Mover, q0, x, y, yaw, hover=False, others=()):
     first = None
     flat = flat_roll(mv, q0, x, y, zg, yaw)
     options = ([("flat", flat)] if flat is not None else []) + [("turn", t) for t in camera_up_turns(mv, q0, x, y, zg, yaw, others)]
-    for kind, val in options:
-        try:
-            over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=yaw, step=0.02, wall_normal=mv.wall_normal(x, y),
+    for kind, val, zo in [(k, v, z) for z in (m["z_carry"], m["z_carry"] - 0.025, m["z_carry"] - 0.045) for k, v in options]:
+        try:                                               # 먼 큐브는 나르는 높이까지 팔이 안 닿음 -> 조금 낮게 접근
+            over = mv.line(q0, (x, y, zo), yaw_end=yaw, step=0.02, wall_normal=mv.wall_normal(x, y),
                            roll_turn=val if kind == "turn" else 0, roll_abs=val if kind == "flat" else None)
             down = mv.line(over[-1], (x, y, zg), step=0.01)
-            up = mv.line(down[-1], (x, y, m["z_carry"]), step=0.01)
             mv.check(q0, over, False, "큐브 위로")
             mv.check(over[-1], down, False, "내려가기")
-            mv.check(down[-1], up, not hover, "들어올리기")
+            up = lift_path(mv, down[-1], not hover)
             return over, down, up
         except ReachError as e:
             first = first or e
@@ -370,14 +384,22 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
             log_offset(goal[0], goal[1], goal, mv.kin.fk_motor(mv.robot.read())[:3, 3], color)
         if not found:
             if hover or not (mv.cfg.get("servo") or {}).get("fallback_open_loop", False):
-                p = mv.tool(mv.q)
-                mv.follow(mv.line(mv.q, (p[0], p[1], m["z_carry"]), step=0.01))
+                try:
+                    mv.follow(lift_path(mv, mv.q, False))
+                except ReachError as e:
+                    raise Abort(f"빠져나올 길이 없음: {e}") from e
                 return False, -1.0                          # 못 맞췄으면 닫지 않고 올라감
             print("    추종 실패 -> 위 카메라 좌표로 그대로 내려감")
             mv.follow(mv.line(mv.q, goal, step=0.01), tol=m["tol_fine"])
-        p = mv.tool(mv.q)
-        up = mv.line(mv.q, (p[0], p[1], m["z_carry"]), step=0.01)       # 고친 자리에서 수직으로
-        mv.check(mv.q, up, not hover, "들어올리기(추종 후)")
+        try:
+            up = lift_path(mv, mv.q, not hover, "들어올리기(추종 후)")       # 고친 자리에서 위로
+        except ReachError as e:
+            print(f"    집은 뒤 올라갈 길이 없음 -> 닫지 않고 빠져나옴: {e}")
+            try:
+                mv.follow(lift_path(mv, mv.q, False))
+            except ReachError as e2:
+                raise Abort(f"빠져나올 길이 없음: {e2}") from e2
+            return False, -1.0
     else:
         mv.follow(down, tol=m["tol_fine"])
     if hover:
@@ -386,7 +408,22 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
         return True, 0.0
     tm["맞추기"] = time.perf_counter() - t0
     t0 = time.perf_counter()
+    shots = []
+    if servo is not None:                                  # 닫기 직전·직후 손목 화면 저장 (빈손으로 닫힌 원인 확인용)
+        shots.append(servo.cam.read())
     g = mv.robot.gripper(m["gripper_close"], wait=m["gripper_close_wait"])
+    if servo is not None:
+        try:
+            shots.append(servo.cam.read())
+            Tz = mv.kin.fk_motor(mv.robot.read())
+            d = HERE / "logs" / "img"
+            d.mkdir(parents=True, exist_ok=True)
+            vis = np.hstack(shots)
+            cv2.putText(vis, f"{color} grip {g:.1f} tool z {Tz[2, 3] * 1000:.0f}mm tilt {np.degrees(np.arccos(np.clip(-Tz[2, 2], -1, 1))):.0f}", (8, 24), 0, 0.7, (0, 255, 255), 2)
+            cv2.imwrite(str(d / f"grasp_{time.strftime('%H%M%S')}_{color}_{'ok' if g > m['grasp_min'] else 'empty'}.jpg"), vis)
+            print(f"    닫음: 그리퍼 {g:.1f}, 툴 높이 {Tz[2, 3] * 1000:.0f}mm")
+        except Exception:  # noqa: BLE001
+            pass
     ok = g > m["grasp_min"]
     mv.follow(up, grip=m["gripper_close"], tol=2 * m["tol_fine"])     # 나르는 높이까지 다 올라간 뒤에만 옆으로
     tm["닫고 올리기"] = time.perf_counter() - t0
