@@ -238,10 +238,12 @@ class SO101Kinematics:
         return [np.clip(s, self.lower, self.upper) for s in seeds]
 
     def ik_down(self, x, y, z, yaw_deg=None, q_seed=None, max_tilt_deg=45.0,
-                pos_tol=0.003, roll_default=0.0) -> IKResult:
+                pos_tol=0.003, roll_default=0.0, roll_ref=None, wall_normal=None) -> IKResult:
         """툴 끝을 (x,y,z) 에 정확히, 접근방향은 '가능한 한' 수직 아래로.
         관절 4개(pan~flex) vs 위치 3개 -> 남는 자유도 1개로 수직과의 각도를 최소화 (기울기 자동 결정).
-        yaw_deg: 큐브 면 방향(deg, 90도 주기). None 이면 roll 은 seed 의 roll (없으면 roll_default)."""
+        yaw_deg: 큐브 면 방향(deg, 90도 주기). None 이면 roll 은 seed 의 roll (없으면 roll_default).
+        roll_ref: (rad) 주면 90도 후보 중 이 값에 가장 가까운 roll (하강 중 손목이 90도 뒤집히지 않게).
+        wall_normal: (XY 단위벡터) 주면 집게 닫힘 방향이 이 벽과 평행(=법선과 수직)인 후보를 우선."""
         p_t = np.array([x, y, z], dtype=float)
         down = np.array([0.0, 0.0, -1.0])
         roll = float(q_seed[4]) if (q_seed is not None and yaw_deg is None) else roll_default
@@ -253,8 +255,12 @@ class SO101Kinematics:
             if pe < 0.002 and ae <= max_tilt_deg:
                 break
         q = best[0]
+        ref = roll_ref
         for _ in range(2 if yaw_deg is not None else 0):   # 집게 방향 맞추기 (툴 오프셋 때문에 2회)
-            roll = self._roll_for_yaw(q, math.radians(yaw_deg))
+            roll = self._roll_for_yaw(q, math.radians(yaw_deg), roll_ref=ref,
+                                      wall_normal=wall_normal if ref is None else None)
+            if roll_ref is not None or wall_normal is not None:
+                ref = roll                                 # 2회째는 1회째 선택을 유지 (둘 다 없으면 원래 동작)
             q, _, _ = self._solve4(p_t, down, roll, q, w_axis=0.01, iters=30)
         q, pe, ae = self._solve4(p_t, down, q[4], q, w_axis=0.002, iters=20)   # 위치 다듬기
         ok = pe < pos_tol and ae <= max_tilt_deg + 0.5
@@ -267,8 +273,10 @@ class SO101Kinematics:
         res.motor_deg = self.q_to_motor(q)
         return res
 
-    def _roll_for_yaw(self, q, yaw_t):
-        """현재 자세에서 집게 닫힘 방향이 yaw_t(90도 주기) 와 맞도록 하는 roll(rad)."""
+    def _roll_for_yaw(self, q, yaw_t, roll_ref=None, wall_normal=None):
+        """현재 자세에서 집게 닫힘 방향이 yaw_t(90도 주기) 와 맞도록 하는 roll(rad).
+        후보(90도 간격) 선택: roll_ref 가 있으면 그것에 가장 가까운 것,
+        wall_normal 이 있으면 닫힘 방향이 벽과 평행한 것 중 |roll| 최소, 둘 다 없으면 |roll| 최소(원래 동작)."""
         if self._roll_sign is None:
             qa, qb = q.copy(), q.copy()
             qa[4], qb[4] = 0.0, 0.1
@@ -280,7 +288,45 @@ class SO101Kinematics:
         # 관절 한계/중립에 가까운 쪽 선택 (90도 대칭)
         cands = [roll + k * math.pi / 2 for k in range(-3, 4)]
         cands = [c for c in cands if self.lower[4] <= c <= self.upper[4]]
-        return min(cands, key=abs) if cands else float(np.clip(roll, self.lower[4], self.upper[4]))
+        if not cands:
+            return float(np.clip(roll, self.lower[4], self.upper[4]))
+        if roll_ref is not None:
+            return min(cands, key=lambda c: abs(c - roll_ref))
+        if wall_normal is not None:
+            n = np.asarray(wall_normal, float)[:2]
+            n = n / (np.linalg.norm(n) + 1e-12)
+
+            def dot_n(c):                      # |cos(닫힘 방향, 벽 법선)| : 0 = 벽과 평행 (좋음)
+                qq = np.array(q, dtype=float)
+                qq[4] = c
+                j = self.fk(qq)[:3, 0][:2]
+                return abs(float(j @ n)) / (np.linalg.norm(j) + 1e-12)
+            dn = {c: dot_n(c) for c in cands}
+            best = min(dn.values())
+            return min((c for c in cands if dn[c] <= best + 0.05), key=abs)
+        return min(cands, key=abs)
+
+    @staticmethod
+    def nearest_wall_normal(x, y, floor_xy, near=0.04):
+        """바구니 안쪽 바닥 다각형(로봇 좌표 m)에서 (x,y) 에 가장 가까운 벽의 안쪽 법선. near 보다 멀면 None."""
+        P = np.asarray(floor_xy, float)
+        if len(P) < 3:
+            return None
+        c = P.mean(0)
+        ang = np.arctan2(P[:, 1] - c[1], P[:, 0] - c[0])
+        P = P[np.argsort(ang)]
+        best = None
+        for i in range(len(P)):
+            a, b = P[i], P[(i + 1) % len(P)]
+            d = b - a
+            t = float(np.clip(np.dot([x, y] - a, d) / (d @ d), 0, 1))
+            dist = float(np.linalg.norm(a + t * d - [x, y]))
+            if best is None or dist < best[0]:
+                nrm = np.array([-d[1], d[0]]) / np.linalg.norm(d)
+                if np.dot(c - a, nrm) < 0:
+                    nrm = -nrm
+                best = (dist, nrm)
+        return best[1] if best and best[0] <= near else None
 
 
 # ---------------------------------------------------------------- CLI

@@ -26,7 +26,9 @@ import cv2
 import numpy as np
 import yaml
 
-from detect import COLOR_ORDER, detect, detect_pixels, draw, load_colors
+from detect import (COLOR_ORDER, detect, detect_pixels, draw, draw_instances, instances_to_legacy,
+                    instances_to_robot, load_colors)
+from detector import Detector
 from kinematics import ARM_JOINTS, SO101Kinematics
 from walls import Walls
 
@@ -62,10 +64,18 @@ class Mover:
         self.q = kin.motor_to_q(robot.read()) if robot else kin.motor_to_q(cfg["home_pose"])
 
     # ---- 계획 (로봇 안 움직임)
-    def ik(self, x, y, z, yaw=None, seed=None):
+    def wall_normal(self, x, y):
+        """벽 가까운 큐브면 그 벽의 안쪽 법선 (집게 방향 선택용). 설정/바구니 구석이 없으면 None."""
+        k = self.cfg.get("kinematics", {})
+        floor = (self.cfg.get("geometry") or {}).get("basket_corners_xy") or []
+        if not k.get("wall_aware_roll") or len(floor) < 3:
+            return None
+        return self.kin.nearest_wall_normal(x, y, floor, k.get("wall_near_m", 0.04))
+
+    def ik(self, x, y, z, yaw=None, seed=None, wall_normal=None):
         fine = z <= self.m["z_approach"] + 1e-3
         r = self.kin.ik_down(x, y, z, yaw, q_seed=self.q if seed is None else seed,
-                             max_tilt_deg=self.max_tilt if fine else self.max_tilt_air)
+                             max_tilt_deg=self.max_tilt if fine else self.max_tilt_air, wall_normal=wall_normal)
         if not r.ok:
             raise ReachError(r.msg)
         return r.q
@@ -73,12 +83,13 @@ class Mover:
     def tool(self, q):
         return self.kin.fk(q)[:3, 3]
 
-    def line(self, q0, p1, yaw_end=None, step=0.01):
-        """q0 의 툴 위치에서 p1 까지 직선 위 IK 점들. 손목 roll 은 시작값에서 yaw_end 로 고르게 바꾼다."""
+    def line(self, q0, p1, yaw_end=None, step=0.01, wall_normal=None):
+        """q0 의 툴 위치에서 p1 까지 직선 위 IK 점들. 손목 roll 은 시작값에서 yaw_end 로 고르게 바꾼다.
+        yaw_end 가 없으면 roll 을 그대로 유지한다 (수직 하강·상승 중 손목이 뒤집히지 않음)."""
         p0, p1 = self.tool(q0), np.asarray(p1, float)
         n = max(int(math.ceil(np.linalg.norm(p1 - p0) / step)), 1)
         r0 = float(q0[4])
-        r1 = float(self.ik(*p1, yaw=yaw_end, seed=q0)[4]) if yaw_end is not None else r0
+        r1 = float(self.ik(*p1, yaw=yaw_end, seed=q0, wall_normal=wall_normal)[4]) if yaw_end is not None else r0
         qs, seed = [], np.array(q0, float)
         for i in range(1, n + 1):
             seed = seed.copy()
@@ -208,13 +219,22 @@ class TrialLog:
 
 
 # ---------------------------------------------------------------- 계획 + 실행
-def shoot(cam, H, ccfg, cfg, tag, img=None):
+def find_cubes(img, H, ccfg, det: Detector | None = None):
+    """{color: (x, y, yaw)} 와 표시용 이미지. HSV 면 원래 detect(), YOLO/hybrid 면 색마다 1개로 변환."""
+    if det is None or det.backend == "hsv":
+        dets = detect(img, H, ccfg)
+        return dets, lambda: draw(img, detect_pixels(img, ccfg), ccfg.get("roi"), dets)
+    insts = instances_to_robot(H, det.detect_px(img, expect=len(COLOR_ORDER))[0])
+    return instances_to_legacy(insts), lambda: draw_instances(img, insts, ccfg)
+
+
+def shoot(cam, H, ccfg, cfg, tag, img=None, det: Detector | None = None):
     img = cam.read() if img is None else img
-    dets = detect(img, H, ccfg)
+    dets, vis = find_cubes(img, H, ccfg, det)
     if cfg["logging"].get("save_images"):
         d = HERE / "logs" / "img"
         d.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(d / f"{tag}.jpg"), draw(img, detect_pixels(img, ccfg), ccfg.get("roi"), dets))
+        cv2.imwrite(str(d / f"{tag}.jpg"), vis())
     return dets
 
 
@@ -222,7 +242,7 @@ def plan_pick(mv: Mover, q0, x, y, yaw, hover=False):
     """큐브 위(나르는 높이) -> 수직 하강 -> 수직 상승. 벽 검사까지 통과해야 반환 (실패 시 ReachError)."""
     m = mv.m
     zg = m["z_grasp"] + (0.01 if hover else 0.0)
-    over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=yaw, step=0.02)
+    over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=yaw, step=0.02, wall_normal=mv.wall_normal(x, y))
     down = mv.line(over[-1], (x, y, zg), step=0.01)
     up = mv.line(down[-1], (x, y, m["z_carry"]), step=0.01)
     mv.check(q0, over, False, "큐브 위로")
@@ -284,7 +304,7 @@ def order_nearest(dets, start_xy):
     return out
 
 
-def plan_only(cfg, kin, walls, H, ccfg, image, hover):
+def plan_only(cfg, kin, walls, H, ccfg, image, hover, det=None):
     if image:
         img = cv2.imread(image)
     else:
@@ -292,7 +312,7 @@ def plan_only(cfg, kin, walls, H, ccfg, image, hover):
         cam = Camera(cfg["camera"]["index"], cfg["camera"]["width"], cfg["camera"]["height"])
         img = cam.read()
         cam.release()
-    dets = detect(img, H, ccfg)
+    dets, _ = find_cubes(img, H, ccfg, det)
     mv = Mover(None, kin, cfg, walls)
     m = cfg["motion"]
     slots = [tuple(s) for s in cfg["place_slots"]]
@@ -357,18 +377,22 @@ def main():
     ap.add_argument("--rest", action="store_true", help="휴식 자세로 천천히 내리고 토크 OFF")
     ap.add_argument("--slow", action="store_true", help="속도·가속도 1/3 (첫 테스트용)")
     ap.add_argument("--stop-on-fail", action="store_true", help="집기 실패·건너뛴 큐브가 생기면 바로 마무리")
+    ap.add_argument("--H", default=str(HERE / "H.npy"), help="호모그래피 파일 (기본 H.npy)")
+    ap.add_argument("--config", default=str(HERE / "config.yaml"))
     args = ap.parse_args()
 
-    cfg = yaml.safe_load(open(HERE / "config.yaml"))
+    cfg = yaml.safe_load(open(args.config))
     kin = SO101Kinematics.from_config(cfg)
     walls = Walls.from_config(cfg)
     if args.rest:
         return rest_mode(cfg, kin, walls)
-    H = np.load(HERE / "H.npy")
+    H = np.load(args.H)
     ccfg = load_colors()
     m = cfg["motion"]
+    det = Detector(cfg, ccfg)
+    print(f"[run] 검출기 {det.backend}" + (f" (요청 {det.requested})" if det.requested != det.backend else ""))
     if args.plan_only:
-        return plan_only(cfg, kin, walls, H, ccfg, args.image, args.hover)
+        return plan_only(cfg, kin, walls, H, ccfg, args.image, args.hover, det)
 
     from camera import Camera
     from robot_io import Robot
@@ -390,7 +414,7 @@ def main():
         mv.goto_motor(home)
         input(">>> Enter 를 누르면 시작 (타이머 시작, Ctrl+C = 그 자리 정지)")
         t0 = time.perf_counter()
-        dets = shoot(cam, H, ccfg, cfg, f"{log.run_id}_0")
+        dets = shoot(cam, H, ccfg, cfg, f"{log.run_id}_0", det=det)
         if args.one:
             dets = {k: v for k, v in dets.items() if k == args.one}
         print(f"[{time.perf_counter() - t0:5.2f}s] 검출: " +
@@ -404,7 +428,7 @@ def main():
                     print("더 이상 찾을 큐브 없음")
                     break
                 mv.goto_motor(home)                         # 못 찾은 큐브가 있으면 다시 촬영
-                dets = shoot(cam, H, ccfg, cfg, f"{log.run_id}_{shots}")
+                dets = shoot(cam, H, ccfg, cfg, f"{log.run_id}_{shots}", det=det)
                 shots += 1
                 if args.one:
                     dets = {k: v for k, v in dets.items() if k == args.one}
@@ -451,10 +475,10 @@ def main():
                     print("--stop-on-fail: 마무리")
                     break
                 mv.goto_motor(home)                         # 팔 치우고 재촬영
-                dets = shoot(cam, H, ccfg, cfg, f"{log.run_id}_{shots}")
+                dets = shoot(cam, H, ccfg, cfg, f"{log.run_id}_{shots}", det=det)
                 shots += 1
             elif m.get("reshoot_after_place") and len(done) < n_target:
-                new = shoot(cam, H, ccfg, cfg, f"{log.run_id}_{shots}")
+                new = shoot(cam, H, ccfg, cfg, f"{log.run_id}_{shots}", det=det)
                 shots += 1
                 dets.update({k: v for k, v in new.items() if k not in done})
         total = time.perf_counter() - t0

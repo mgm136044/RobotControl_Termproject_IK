@@ -7,7 +7,8 @@
 
 키 (조정 모드)
   1~5 : 색 선택 (빨 주 노 초 파)     좌클릭 : 그 픽셀 HSV 로 현재 색 범위 자동 설정
-  r   : ROI(바구니 안쪽 바닥) 4점 클릭 시작     x : ROI 삭제
+  r   : ROI(바구니 안쪽, 테두리 포함) 4점 클릭 시작     x : ROI 삭제
+  f   : 바닥 ROI(floor_roi: 바구니 '바닥' 네 구석) 4점 클릭 -> 중심이 바닥 밖인 덩어리(벽 구멍 등) 제외   g : 바닥 ROI 삭제
   c   : 현재 프레임을 data/hsv_imgs/ 에 저장 (나중에 --check 용)
   s   : colors.json 저장           q/ESC : 종료(저장 안 함)
   빨강은 Hmin > Hmax 로 두면 0/180 양쪽 범위를 합쳐서 사용.
@@ -90,7 +91,7 @@ def tune_mode(args):
         from camera import Camera
         cam = Camera(args.cam, args.width, args.height)
 
-    state = {"color": "red", "roi_pts": None, "frame": None}
+    state = {"color": "red", "roi_pts": None, "frame": None, "roi_key": "roi"}
     win = "calib_hsv"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
 
@@ -118,9 +119,9 @@ def tune_mode(args):
             state["roi_pts"].append([int(x), int(y)])
             print("ROI 점", len(state["roi_pts"]), (x, y))
             if len(state["roi_pts"]) == 4:
-                ccfg["roi"] = state["roi_pts"]
+                ccfg[state["roi_key"]] = state["roi_pts"]
                 state["roi_pts"] = None
-                print("ROI 설정 완료")
+                print(f"{state['roi_key']} 설정 완료")
             return
         hsv = cv2.cvtColor(cv2.GaussianBlur(state["frame"], (5, 5), 0), cv2.COLOR_BGR2HSV)
         patch = hsv[max(0, y - 3):y + 4, max(0, x - 3):x + 4].reshape(-1, 3)
@@ -144,6 +145,8 @@ def tune_mode(args):
         m = color_mask(hsv, r["lo"], r["hi"]) & roi_mask(frame.shape, ccfg.get("roi"))
         px = detect_pixels(frame, ccfg)
         vis = draw(frame, px, ccfg.get("roi"))
+        if ccfg.get("floor_roi"):
+            cv2.polylines(vis, [np.array(ccfg["floor_roi"], np.int32)], True, (255, 0, 255), 1)
         if state["roi_pts"]:
             for p in state["roi_pts"]:
                 cv2.circle(vis, tuple(p), 5, (255, 255, 255), -1)
@@ -162,8 +165,13 @@ def tune_mode(args):
             state["color"] = COLOR_ORDER[k - ord("1")]
             set_tb(state["color"])
         elif k == ord("r"):
-            state["roi_pts"] = []
-            print("ROI: 바구니 안쪽 바닥 4 모서리를 순서대로 클릭")
+            state["roi_pts"], state["roi_key"] = [], "roi"
+            print("ROI: 바구니 안쪽 4 모서리를 순서대로 클릭")
+        elif k == ord("f"):
+            state["roi_pts"], state["roi_key"] = [], "floor_roi"
+            print("바닥 ROI: 바구니 '바닥' 4 모서리(벽이 시작되는 선)를 순서대로 클릭")
+        elif k == ord("g"):
+            ccfg.pop("floor_roi", None)
         elif k == ord("x"):
             ccfg["roi"] = None
         elif k == ord("c"):

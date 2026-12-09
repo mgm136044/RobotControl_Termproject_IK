@@ -1,6 +1,7 @@
 """OpenCV 카메라 (항상 최신 프레임을 받도록 버퍼 비우기)."""
 from __future__ import annotations
 
+import sys
 import time
 
 import cv2
@@ -9,7 +10,8 @@ import cv2
 class Camera:
     def __init__(self, index=0, width=1280, height=720, fps=30, exposure=None, autofocus_off=True):
         src = int(index) if str(index).isdigit() else index   # 숫자 또는 /dev/video* 경로
-        self.cap = cv2.VideoCapture(src, cv2.CAP_V4L2)
+        # 리눅스는 V4L2, 맥은 기본 백엔드(AVFoundation). 맥에서 노출/자동초점 설정은 대개 적용되지 않음 (미검증)
+        self.cap = cv2.VideoCapture(src) if sys.platform == "darwin" else cv2.VideoCapture(src, cv2.CAP_V4L2)
         if not self.cap.isOpened():
             self.cap = cv2.VideoCapture(src)
         if not self.cap.isOpened():

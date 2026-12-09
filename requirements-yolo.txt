@@ -1,0 +1,6 @@
+# YOLO 검출(선택). HSV 만 쓸 때는 필요 없음.
+# 기존 lerobot 환경을 건드리기 싫으면 별도 venv 에 설치해서 학습하고, 로봇 PC 에는 onnxruntime 만 있어도 추론 가능 (.onnx)
+ultralytics>=8.4     # 학습, .pt 추론 (PyTorch 포함)
+onnxruntime>=1.20    # .onnx 추론 (맥: CoreMLExecutionProvider 포함)
+onnx                 # 내보내기
+onnxslim             # 내보내기 (simplify)
