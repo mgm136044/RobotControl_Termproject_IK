@@ -252,12 +252,30 @@ def shoot(cam, H, ccfg, cfg, tag, img=None, det: Detector | None = None):
     return dets
 
 
+def camera_up_turns(mv: Mover, q0, x, y, z, yaw):
+    """손목 90도 회전 후보(큐브는 90도 대칭)를 '손목 카메라가 위를 향하는 순'으로 정렬.
+    카메라는 그리퍼 왼쪽(툴 +y)에 달려 있어, 그쪽이 위로 가면 벽·바닥에서 가장 멀다.
+    수직으로 내려갈 때는 어느 쪽도 위가 아니므로 덜 돌리는 쪽을 먼저 쓰고, 벽 검사에 걸리면 다음 후보로 넘어간다."""
+    try:
+        q = np.array(mv.ik(x, y, z, yaw=yaw, seed=q0), float)
+    except ReachError:
+        return [0, 1, -1, 2, -2]
+    cand = []
+    for k in (0, 1, -1, 2, -2):
+        qk = q.copy()
+        qk[4] += k * math.pi / 2
+        if mv.kin.lower[4] <= qk[4] <= mv.kin.upper[4]:
+            up = float(mv.kin.fk(qk)[2, 1])            # 카메라 쪽(툴 +y)의 위쪽 성분: 1 = 정확히 위
+            cand.append((-round(up, 1), abs(k), k))
+    return [k for _, _, k in sorted(cand)] or [0]
+
+
 def plan_pick(mv: Mover, q0, x, y, yaw, hover=False):
     """큐브 위(나르는 높이) -> 수직 하강 -> 수직 상승. 벽 검사까지 통과해야 반환 (실패 시 ReachError)."""
     m = mv.m
     zg = m["z_grasp"] + (0.01 if hover else 0.0)
     first = None
-    for turn in (0, 1, -1, 2, -2):          # 벽에 걸리면 손목을 90도씩 돌려 본다 (손목 카메라가 벽 반대쪽으로)
+    for turn in camera_up_turns(mv, q0, x, y, zg, yaw):
         try:
             over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=yaw, step=0.02, wall_normal=mv.wall_normal(x, y), roll_turn=turn)
             down = mv.line(over[-1], (x, y, zg), step=0.01)
@@ -265,8 +283,6 @@ def plan_pick(mv: Mover, q0, x, y, yaw, hover=False):
             mv.check(q0, over, False, "큐브 위로")
             mv.check(over[-1], down, False, "내려가기")
             mv.check(down[-1], up, not hover, "들어올리기")
-            if turn:
-                print(f"    손목을 {turn * 90:+d}도 돌려 벽을 피함")
             return over, down, up
         except ReachError as e:
             first = first or e
