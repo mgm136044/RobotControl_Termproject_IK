@@ -701,6 +701,9 @@ def plan_only(cfg, kin, walls, H, ccfg, image, hover, det=None):
         img = cam.read()
         cam.release()
     walls, ccfg = find_basket(img, H, cfg, ccfg, walls)
+    if walls is None and (cfg.get("geometry") or {}).get("require_walls"):
+        print("실패: 바구니 테두리를 못 찾음 -> 실제 실행은 시작하지 않음 (팔이 화면을 가리면 python run.py --rest)")
+        return
     dets, _ = find_cubes(img, H, ccfg, det)
     mv = Mover(None, kin, cfg, walls)
     m = cfg["motion"]
@@ -796,8 +799,9 @@ def main():
     robot.torque(True)
     walls, ccfg = find_basket(cam.read(), H, cfg, ccfg, walls, cam=cam)      # 팔이 휴식 자세일 때(바구니를 가리지 않음) 테두리 찾기
     if walls is None and (cfg.get("geometry") or {}).get("require_walls"):
-        robot.torque(False)
-        raise SystemExit("바구니 테두리를 못 찾아 벽 검사를 할 수 없음 -> 안전을 위해 시작하지 않음 (바구니 위치·조명 확인 후 다시)")
+        robot.hold_on_exit()                               # 토크를 끄지 않음: 앞 실행이 공중에서 멈춘 팔이면 떨어진다 (12/09 22:09 실제로 떨어짐)
+        raise SystemExit("바구니 테두리를 못 찾아 벽 검사를 할 수 없음 -> 안전을 위해 시작하지 않음. 팔은 토크를 켠 채 그 자리에 둠.\n"
+                         "  팔이 화면을 가리고 있으면: python run.py --rest 로 내린 뒤 다시. 아니면 바구니 위치·조명 확인")
     mv = Mover(robot, kin, cfg, walls, slow=args.slow)
     print(walls.describe() if walls else "[주의] 벽 정보 없음 -> 벽 충돌 검사 안 함")
     print(f"속도 상한 {mv.vmax:.0f}도/s, 가속 {mv.amax:.0f}도/s^2" + (" (--slow)" if args.slow else ""))
