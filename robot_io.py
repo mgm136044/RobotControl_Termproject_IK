@@ -69,10 +69,12 @@ class Robot:
 
     # ---------------------------------------------------------------- 설정
     def set_motion_params(self, acceleration: int | None = None, velocity: int | None = None,
-                          p_coef: int | None = None):
-        """STS3215: Acceleration 0~254 (0=제한없음/최대), Goal_Velocity 0=최대."""
+                          p_coef: int | None = None, gripper_acceleration: int | None = None):
+        """STS3215: Acceleration 0~254 (0=제한없음/최대), Goal_Velocity 0=최대.
+        gripper_acceleration: 그리퍼만 따로 (없으면 acceleration 과 같음)."""
         for m in ALL_JOINTS:
-            for reg, val in (("Acceleration", acceleration), ("Goal_Velocity", velocity),
+            acc = gripper_acceleration if m == "gripper" and gripper_acceleration is not None else acceleration
+            for reg, val in (("Acceleration", acc), ("Goal_Velocity", velocity),
                              ("P_Coefficient", p_coef)):
                 if val is None:
                     continue

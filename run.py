@@ -68,6 +68,8 @@ class Mover:
         self.bias = np.zeros(len(ARM_JOINTS))
         self.bias_gain = m.get("sag_gain", 0.35)
         self.bias_max = m.get("sag_max_deg", 6.0)
+        self.sag_still = m.get("sag_still_deg", 0.3)   # 20ms 사이 이만큼도 안 움직이면 '멈췄는데 모자람'으로 보고 처짐 보정을 더함
+        self.late_n, self.late_max = 0, 0.0            # 50Hz 경로 보내기가 10ms 넘게 늦은 횟수·최대 지연 (영상 저장 등 다른 일이 끼어드는지 확인용)
         self.q = kin.motor_to_q(robot.read()) if robot else kin.motor_to_q(cfg["home_pose"])
 
     # ---- 계획 (로봇 안 움직임)
@@ -213,7 +215,11 @@ class Mover:
             else:
                 bad_since = None
             k += 1
-            time.sleep(max(0.0, t0 + k * DT - time.perf_counter()))
+            late = time.perf_counter() - (t0 + k * DT)
+            if late > 0.010:
+                self.late_n += 1
+                self.late_max = max(self.late_max, late)
+            time.sleep(max(0.0, -late))
         final = P[-1]
         robot.write(dict(zip(ARM_JOINTS, map(float, final + self.bias))))
         tol = tol or self.m["tol_transit"]
@@ -226,7 +232,7 @@ class Mover:
             err = float(np.abs(now - ref).max())
             if err < tol:
                 break
-            if precise and prev is not None and float(np.abs(now - prev).max()) < 0.3:    # 멈췄는데 모자람 -> 더 민다
+            if precise and prev is not None and float(np.abs(now - prev).max()) < self.sag_still:    # 멈췄는데 모자람 -> 더 민다
                 self.bias = np.clip(self.bias + self.bias_gain * (final - now), -self.bias_max, self.bias_max)
                 robot.write(dict(zip(ARM_JOINTS, map(float, final + self.bias))))
             prev = now
@@ -296,7 +302,7 @@ def shoot(cam, H, ccfg, cfg, tag, img=None, det: Detector | None = None):
 
 
 def rim_ok(r, g):
-    """찾은 테두리가 그럴듯한지 (geometry.rim_max_angle_deg, rim_mag_range 가 있을 때만 검사)."""
+    """찾은 테두리가 그럴듯한지 (geometry.rim_max_angle_deg, rim_expect_xy 가 있을 때만 검사)."""
     if r is None:
         return False
     rim = np.asarray(r["rim_xy"], float)
@@ -305,27 +311,33 @@ def rim_ok(r, g):
     if g.get("rim_max_angle_deg") is not None and ang > g["rim_max_angle_deg"]:
         print(f"[주의] 바구니 테두리가 {ang:.0f}도 돌아가 보임 -> 이 화면은 버림")
         return False
-    lo, hi = g.get("rim_mag_range") or (0, 9)
-    if r.get("mag_measured") and not lo <= r["mag"] <= hi:
-        print(f"[주의] 테두리 배율 {r['mag']:.3f} 가 범위 밖 -> 이 화면은 버림")
-        return False
+    if g.get("rim_expect_xy"):                             # 바구니를 늘 같은 자리에 두는 곳(연구실): 그 자리에서 크게 벗어나면 잘못 찾은 것
+        off = float(np.linalg.norm(rim - np.asarray(g["rim_expect_xy"], float), axis=1).max())
+        if off > g.get("rim_expect_tol", 0.03):
+            print(f"[주의] 찾은 바구니 테두리가 평소 자리에서 {off * 100:.1f}cm 벗어남 -> 이 화면은 버림")
+            return False
     return True
 
 
 def find_basket(img, H, cfg, ccfg, walls, cam=None):
     """위 카메라 화면에서 바구니 테두리를 찾아 (벽, 인식 영역)을 갱신. 못 찾으면 받은 것을 그대로 돌려줌.
-    cam 을 주면 이상한 결과(rim_ok 실패)일 때 새 화면으로 3번까지 다시 찾는다."""
+    cam 을 주면 이상한 결과(rim_ok 실패)일 때 새 화면으로 다시 찾는다 (모두 geometry.rim_tries 장, 기본 4)."""
     g = cfg.get("geometry") or {}
     if not g.get("rim_from_camera"):
         return walls, ccfg
     try:
         import basket_vision as bv
         bv.WHITE_DESK = bool(g.get("rim_white_desk"))
-        for k in range(4 if cam is not None else 1):
+        for k in range(int(g.get("rim_tries", 4)) if cam is not None else 1):
             if k:
                 time.sleep(0.15)
                 img = cam.read()
-            r = bv.detect_rim(img, H, tuple(g.get("basket_size", (0.435, 0.29))), inset=0.0, mag=g.get("rim_mag"))
+            size = tuple(g.get("basket_size", (0.435, 0.29)))
+            r = bv.detect_rim(img, H, size, inset=0.0, mag=g.get("rim_mag"))
+            lo, hi = g.get("rim_mag_range") or (0, 9)
+            if r is not None and r["mag_measured"] and not lo <= r["mag"] <= hi and g.get("rim_mag"):
+                print(f"[주의] 잰 테두리 배율 {r['mag']:.3f} 가 범위 밖 -> 저장값 {g['rim_mag']} 로 계산")    # 12/09 밤: 같은 장면에서 1.02~1.03 과 1.10~1.12 를 오감
+                r = bv.detect_rim(img, H, size, inset=0.0, mag=g["rim_mag"], measure=False)
             if rim_ok(r, g):
                 break
             r = None
@@ -435,6 +447,24 @@ def plan_pick(mv: Mover, q0, x, y, yaw, hover=False, others=()):
         return list(pre) + list(over), down, up
 
 
+def joint_hop(mv: Mover, q0, path, holding, what):
+    """벽을 넘는 이동을 관절 보간 한 번으로 (motion.joint_transit). 직선 경로는 구간마다 가장 많이 도는 관절이 바뀌어
+    길어진다(Fable 검토: 92~134도 -> 70~96도). 끝 자세는 직선 경로와 같고, 중간에 집게 끝이 양 끝보다
+    joint_transit_dip 넘게 내려가거나 벽 검사(넘는 이동 여유)에 걸리면 None -> 원래 직선 경로를 쓴다."""
+    m = mv.m
+    if not m.get("joint_transit") or not path:
+        return None
+    q0, q1 = np.asarray(q0, float), np.asarray(path[-1], float)
+    zs = [float(mv.tool(q0 + (q1 - q0) * t)[2]) for t in np.linspace(0.0, 1.0, 21)]
+    if min(zs) < min(zs[0], zs[-1]) - m.get("joint_transit_dip", 0.02):
+        return None
+    try:
+        mv.check(q0, [q1], holding, what, transit=True)
+    except ReachError:
+        return None
+    return [q1]
+
+
 def _plan_pick(mv: Mover, q0, x, y, yaw, hover=False, others=()):
     """큐브 위(나르는 높이) -> 수직 하강 -> 수직 상승. 벽 검사까지 통과해야 반환 (실패 시 ReachError)."""
     m = mv.m
@@ -449,7 +479,11 @@ def _plan_pick(mv: Mover, q0, x, y, yaw, hover=False, others=()):
             over = mv.line(q0, (x, y, zo), yaw_end=yaw, step=0.04, wall_normal=mv.wall_normal(x, y),
                            roll_turn=val if kind == "turn" else 0, roll_abs=val if kind == "flat" else None)
             down = mv.line(over[-1], (x, y, zg), step=0.02)
-            mv.check(q0, over, False, "큐브 위로", transit=True)
+            hop = joint_hop(mv, q0, over, False, "큐브 위로")
+            if hop is None:
+                mv.check(q0, over, False, "큐브 위로", transit=True)
+            else:
+                over = hop
             mv.check(over[-1], down, False, "내려가기")
             up = lift_path(mv, down[-1], not hover)
             return over, down, up
@@ -464,7 +498,11 @@ def plan_place(mv: Mover, q0, slot):
     over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=mv.cfg.get("place_yaw"), step=0.04)
     down = mv.line(over[-1], (x, y, m["z_release"]), step=0.02)
     up = mv.line(down[-1], (x, y, m["z_carry"]), step=0.02)     # 놓은 뒤 항상 나르는 높이까지 (낮게 돌아가다 벽에 부딪힘, 12/09)
-    mv.check(q0, over, True, "A4 로 나르기", transit=True)
+    hop = joint_hop(mv, q0, over, True, "A4 로 나르기")
+    if hop is None:
+        mv.check(q0, over, True, "A4 로 나르기", transit=True)
+    else:
+        over = hop
     mv.check(over[-1], down, True, "놓으러 내려가기")
     mv.check(down[-1], up, False, "놓은 뒤 올라가기")
     return over, down, up
@@ -753,7 +791,8 @@ def main():
     cam.start_stream(publish="top")                      # 계속 읽기 (최신 프레임 즉시 사용 + 실시간 창 live.py)
     robot = Robot(cfg["robot"]["port"], cfg["robot"]["id"])
     log = TrialLog(cfg["logging"]["trials_csv"])
-    robot.set_motion_params(acceleration=m.get("acceleration"), velocity=m.get("velocity"))
+    robot.set_motion_params(acceleration=m.get("acceleration"), velocity=m.get("velocity"),
+                            gripper_acceleration=m.get("gripper_acceleration"))
     robot.torque(True)
     walls, ccfg = find_basket(cam.read(), H, cfg, ccfg, walls, cam=cam)      # 팔이 휴식 자세일 때(바구니를 가리지 않음) 테두리 찾기
     if walls is None and (cfg.get("geometry") or {}).get("require_walls"):
@@ -914,6 +953,8 @@ def main():
         total = time.perf_counter() - t0
         mv.goto_motor(home)
         print(f"\n===== 완료 {slot_i}/{n_target}  전체 {total:.2f}s  (최대 추종 오차 {mv.max_track:.1f}도) =====")
+        if mv.late_n:
+            print(f"50Hz 경로 보내기가 10ms 넘게 늦은 횟수 {mv.late_n}번 (최대 {mv.late_max * 1000:.0f}ms)")
         if mv.min_cross is not None and mv.walls is not None:
             print(f"벽 위를 지날 때 집게 끝 최저 높이 {mv.min_cross * 1000:.0f}mm (계산값. 벽 윗면 설정 {mv.walls.top * 1000:.0f}mm, 그때 관절 뒤처짐 {mv.cross_lag:.0f}도)")
         log.log(color="TOTAL", attempt=sum(min(t, m['max_retries'] + 1) for t in tries.values()),

@@ -93,11 +93,12 @@ def rim_edges(img):
     return dict(right=right, top=top, bottom=bottom)
 
 
-def detect_rim(img, H, size=(0.435, 0.29), inset=0.008, mag=None):
+def detect_rim(img, H, size=(0.435, 0.29), inset=0.008, mag=None, measure=True):
     """-> dict(rim_xy=[4점: 로봇쪽-오른쪽, 먼쪽-오른쪽, 먼쪽-왼쪽, 로봇쪽-왼쪽] (테두리 안쪽 선, 로봇 좌표), mag, px) 또는 None
 
     좌표 변환 H 는 바구니 바닥 높이 기준이라 9cm 위 테두리는 바깥으로 벌어져 보인다. 오른쪽 벽의 보이는 길이 / 실제 길이로
-    그 배율(mag)을 재고(위·아래 모서리가 다 보일 때), 화면 중심 아래 점을 기준으로 되돌린다."""
+    그 배율(mag)을 재고(위·아래 모서리가 다 보일 때), 화면 중심 아래 점을 기준으로 되돌린다.
+    measure=False: 재지 않고 받은 mag(저장값)를 쓴다."""
     e = rim_edges(img)
     if e is None:
         return None
@@ -109,7 +110,7 @@ def detect_rim(img, H, size=(0.435, 0.29), inset=0.008, mag=None):
     if d[0] > 0:                                             # 오른쪽 벽 방향: 먼 쪽 -> 로봇 쪽 (x 가 줄어드는 방향)
         d = -d
     m_meas = None
-    if e["bottom"] is not None:
+    if measure and e["bottom"] is not None:
         a_br = _proj(H, [_cross(e["right"], e["bottom"])])[0]
         m_meas = float(np.linalg.norm(a_tr - a_br) / long_)
         if not 1.02 < m_meas < 1.35:
