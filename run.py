@@ -74,7 +74,12 @@ class Mover:
     def wall_normal(self, x, y):
         """벽 가까운 큐브면 그 벽의 안쪽 법선 (집게 방향 선택용). 설정/바구니 구석이 없으면 None."""
         k = self.cfg.get("kinematics", {})
-        floor = (self.cfg.get("geometry") or {}).get("basket_corners_xy") or []
+        g = self.cfg.get("geometry") or {}
+        floor = g.get("basket_corners_xy") or []
+        if k.get("wall_aware_roll") and len(floor) < 3 and self.walls is not None and g.get("wall_roll_from_rim"):
+            rim = np.asarray(self.walls.rim, float)        # 바닥 구석을 안 잰 곳(연구실): 화면에서 찾은 테두리를 안쪽으로 들여서 씀
+            ctr = rim.mean(0)
+            floor = (rim + (ctr - rim) / np.linalg.norm(ctr - rim, axis=1, keepdims=True) * float(g.get("wall_roll_inset", 0.025)) * math.sqrt(2)).tolist()
         if not k.get("wall_aware_roll") or len(floor) < 3:
             return None
         return self.kin.nearest_wall_normal(x, y, floor, k.get("wall_near_m", 0.04))
@@ -391,6 +396,8 @@ def _plan_pick(mv: Mover, q0, x, y, yaw, hover=False, others=()):
     first = None
     flat = flat_roll(mv, q0, x, y, zg, yaw)
     options = ([("flat", flat)] if flat is not None else []) + [("turn", t) for t in camera_up_turns(mv, q0, x, y, zg, yaw, others)]
+    k = getattr(mv, "turn_skip", 0) % len(options)       # 같은 큐브를 추종에서 포기한 뒤 다시 집을 때: 손목을 다른 방향부터 시도 (task.retry_turn)
+    options = options[k:] + options[:k]
     for kind, val, zo in [(k, v, z) for z in (m["z_carry"], m["z_carry"] - 0.025, m["z_carry"] - 0.045) for k, v in options]:
         try:                                               # 먼 큐브는 나르는 높이까지 팔이 안 닿음 -> 조금 낮게 접근
             over = mv.line(q0, (x, y, zo), yaw_end=yaw, step=0.04, wall_normal=mv.wall_normal(x, y),
@@ -470,6 +477,25 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
         time.sleep(1.5)
         mv.follow(up)
         return True, 0.0
+    sc_ = mv.cfg.get("servo") or {}
+    if servo is not None and color and sc_.get("align_squeeze"):
+        # 큐브가 집게에 대해 많이 돌아가 있으면 모서리를 물어 놓친다 (12/09 연구실: 놓친 6회 중 5회). 살짝 조였다 풀면 큐브가 집게에 맞춰 돈다.
+        try:
+            from wrist_servo import cube_angle
+            a0 = cube_angle(servo.cam.read(), color)
+            if a0 is not None and abs(a0) > sc_.get("align_angle_deg", 15.0):
+                mv.robot.gripper(sc_.get("align_grip", 12.5), wait=sc_.get("align_wait", 0.30))
+                mv.robot.gripper(m["gripper_open"], wait=0.20)
+                again = servo.descend(mv, sc_.get("z_min", 0.012), color=color, max_iter=6, verbose=False)
+                a1 = cube_angle(servo.cam.read(), color)
+                print(f"    큐브가 집게에 {a0:+.0f}도 돌아가 있음 -> 살짝 조였다 풀어 맞춤 -> " +
+                      ("화면에서 놓침" if a1 is None else f"{a1:+.0f}도") + ("" if again else " (다시 맞추기 실패)"))
+                if not again:
+                    mv.follow(lift_path(mv, mv.q, False))
+                    return False, -1.0
+                up = lift_path(mv, mv.q, True, "들어올리기(맞춘 뒤)")
+        except ReachError as e:
+            print(f"    맞춘 뒤 올라갈 길 계산 실패 -> 처음 계획대로: {e}")
     tm["맞추기"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     shots = []
@@ -677,6 +703,7 @@ def main():
         print(f"[{time.perf_counter() - t0:5.2f}s] 검출: " +
               ", ".join(f"{c}({v[0]:.3f},{v[1]:.3f},{v[2]:.0f}d)" for c, v in dets.items()))
         done, tries, slot_i, shots = [], {c: 0 for c in COLOR_ORDER}, 0, 1
+        servo_fail = {}
         cur_xy = (0.2, 0.0)
         while slot_i < min(n_target, len(slots)):
             todo = {c: v for c, v in dets.items() if c not in done and tries[c] <= m["max_retries"]}
@@ -707,7 +734,9 @@ def main():
             try:
                 others = [(v[0], v[1]) for k, v in dets.items() if k != c and k not in done]
                 t_plan = time.perf_counter()
+                mv.turn_skip = servo_fail.get(c, 0) if (cfg.get("task") or {}).get("retry_turn") else 0
                 plan = plan_pick(mv, mv.q, x, y, yaw, hover=args.hover, others=others)
+                mv.turn_skip = 0
                 t_plan = time.perf_counter() - t_plan
                 if not args.hover:
                     plan_place(mv, plan[2][-1], slots[slot_i])     # 놓기까지 미리 확인
@@ -728,6 +757,8 @@ def main():
             import live
             live.get().status(status="going to cube", cube=c, line=f"--- {c} at ({x:.3f},{y:.3f}) try {tries[c]}")
             ok, g = pick(mv, plan, hover=args.hover, servo=servo, color=c)
+            if not ok and g < 0:                           # 닫아 보지도 못함 (추종 포기: 벽에 막힘 등) -> 다음 시도는 손목 방향을 바꿔서
+                servo_fail[c] = servo_fail.get(c, 0) + 1
             live.get().status(status="grasped -> placing" if ok else "grasp failed", result=None if ok else f"{c}: FAIL (grip {g:.1f})")
             if args.hover:
                 done.append(c)

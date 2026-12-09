@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import cv2
@@ -85,6 +86,9 @@ def color_blob(img, color, min_area=500, near=None):
     return best[1] if best else None
 
 
+SIZE_FROM_AREA = 0.0      # 0: 크기 = sqrt(상자 넓이) (원래). >0: 크기 = 이 값 x sqrt(덩어리 면적). WristServo 가 servo.size_mode 로 정함
+
+
 def target_blob(img, color, t=None, last=None, min_area=2500):
     """추종 대상: 목표 색 화소 덩어리 (상자 중심·크기는 YOLO 상자와 같은 뜻). 옆에 다른 색 큐브가 붙어 있어도 갈라서 본다.
     여러 개면 직전 자리(last)에, 없으면 목표 자리(t)에 가까운 것. 길쭉하거나 듬성듬성한 덩어리(책상·벽 구멍)는 뺀다."""
@@ -98,12 +102,46 @@ def target_blob(img, color, t=None, last=None, min_area=2500):
         if a < min_area or not 0.45 < w / h < 2.2 or a / (w * h) < 0.5:
             continue
         u, v, sz = _feat([x, y, w, h])
+        if SIZE_FROM_AREA:                                   # 돌아간 큐브는 상자가 부풀려 보임(30도: +20%) -> 면적으로 크기를 잼 (servo.size_mode: area)
+            sz = SIZE_FROM_AREA * float(np.sqrt(a))
         d = dict(u=u, v=v, s=sz, box=[float(x), float(y), float(w), float(h)], score=1.0, src="color", area=float(a))
         ref = (last["u"], last["v"]) if last is not None else (t[0], t[1]) if t is not None else None
         key = -a if ref is None else np.hypot(u - ref[0], v - ref[1]) - 0.3 * np.sqrt(a)      # 가깝고 큰 것
         if best is None or key < best[0]:
             best = (key, d)
     return best[1] if best else None
+
+
+def cube_angle(img, color, min_area=2500):
+    """손목 화면에서 큐브가 집게(화면 가로축)에 대해 돌아간 각도(도, -45~45). 못 구하면 None.
+    목표 색 덩어리의 볼록 윤곽에서 '가로에 가까운 변'들의 기울기를 길이로 가중 평균한다 (화면 가장자리에 잘린 변은 뺌).
+    12/09 연구실 집기 32회: |각도| 15도 초과 10회 중 5회 놓침, 이하 22회 중 1회 놓침."""
+    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
+    m = (hue_class(hsv) == _HUE_NAMES.index(color)).astype(np.uint8) * 255
+    m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_OPEN, _K), cv2.MORPH_CLOSE, _K)
+    cs = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    if not cs:
+        return None
+    c = max(cs, key=cv2.contourArea)
+    if cv2.contourArea(c) < min_area:
+        return None
+    hull = cv2.convexHull(c)
+    ap = cv2.approxPolyDP(hull, 0.02 * cv2.arcLength(hull, True), True).reshape(-1, 2).astype(float)
+    H, W = img.shape[:2]
+    num = den = 0.0
+    for i in range(len(ap)):
+        p, q = ap[i], ap[(i + 1) % len(ap)]
+        if max(p[0], q[0]) <= 3 or max(p[1], q[1]) <= 3 or min(p[0], q[0]) >= W - 4 or min(p[1], q[1]) >= H - 4:
+            continue
+        d = q - p
+        L = float(np.hypot(d[0], d[1]))
+        if L < 25:
+            continue
+        ang = (math.degrees(math.atan2(d[1], d[0])) + 90.0) % 180.0 - 90.0
+        if abs(ang) <= 45:
+            num += ang * L
+            den += L
+    return num / den if den > 0 else None
 
 
 def split_by_color(img, blobs, min_part=900, min_frac=0.25):
@@ -318,6 +356,8 @@ class WristServo:
     def __init__(self, cfg, cam, det: WristDetector | None = None):
         self.c = (cfg.get("servo") or {})
         self.cam = cam
+        global SIZE_FROM_AREA
+        SIZE_FROM_AREA = float(self.c.get("size_area_k", 1.075)) if self.c.get("size_mode") == "area" else 0.0
         self.det = det or WristDetector(weights=HERE / self.c.get("weights", "models/wrist_yolo.pt"), backend=self.c.get("detector", "auto"))
         d = load_servo()
         t = (d.get("target") or {}).get(self.det.name)
