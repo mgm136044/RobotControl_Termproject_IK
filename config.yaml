@@ -3,11 +3,11 @@
 # 표시된 [보정] 값은 실물에서 calib_homography.py 결과로 채운다.
 
 robot:
-  port: /dev/ttyACM0          # [환경] ls /dev/ttyACM*
-  id: my_so101                # [환경] lerobot-calibrate 때 쓴 --robot.id (캘리브레이션 파일명)
+  port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5AE6085961-if00   # [환경] 팔로워 (12/08 새 보드, by-id 고정 경로)
+  id: term_follower           # [환경] lerobot-record 와 같은 캘리브레이션 id (my_awesome_* 쓰지 말 것)
 
 camera:
-  index: 0                    # [환경] 바구니 위 고정 카메라. 숫자 또는 /dev/video2 같은 경로
+  index: /dev/cam_top         # [환경] 바구니 위 고정 카메라 (udev 링크, USB 포트 기준)
   width: 640                 # 받은 탑뷰 사진과 동일 (LeRobot 녹화 설정)
   height: 480
   exposure: null              # 조명 흔들리면 숫자로 고정 (예: 150)
@@ -19,46 +19,59 @@ kinematics:
   joint_offset_deg: {shoulder_pan: 0, shoulder_lift: 0, elbow_flex: 0, wrist_flex: 0, wrist_roll: 0}
   limit_margin_deg: 3
   tool_offset: [0.0, 0.0, 0.0]  # 툴 프레임 기준 집는 점 미세조정 (m)
-  max_tilt_deg: 45              # 집기/놓기 높이에서 수직으로 안 닿을 때 기울일 최대 각도
+  max_tilt_deg: 65              # 집기/놓기 높이에서 수직으로 안 닿을 때 기울일 최대 각도 (12/08 텔레옵: 먼 큐브를 54~59도로 집음)
   max_tilt_transit_deg: 70      # 공중(나르는 높이)에서는 많이 기울여도 됨
 
 motion:
-  z_grasp: 0.020        # [보정] 집는 높이 (calib_homography 가 출력하는 평균 z)
-  z_approach: 0.060     # 큐브 바로 위 접근 높이 (여기서 수직 하강)
-  z_carry: 0.130        # 나르는 높이 (바구니 벽 9cm + 큐브 + 여유)
-  z_release: 0.045      # A4 위 놓는 높이 (책상 기준 2~3cm 위가 되도록)
+  z_grasp: 0.025        # [보정 12/08 에피소드] 텔레옵 집기 z 중앙값 0.029(수직), 최저 0.014 -> 조금 깊게
+  z_approach: 0.060     # 이 높이 아래에서는 max_tilt_deg, 위에서는 max_tilt_transit_deg 로 기울기 제한
+  z_carry: 0.150        # 나르는 높이. [12/08] 0.13 이면 관절이 따로 움직일 때 벽 위를 0.09까지 스침(시뮬레이션) -> 0.15 (최저 0.117)
+  z_release: 0.035      # [보정 12/08] 텔레옵 놓기 z 중앙값 0.026 + 여유 1cm
   dx: 0.0               # [보정] 집기 위치 보정 (m) - 실제 10회 평균 오차의 반대 부호
   dy: 0.0
-  acceleration: 60      # STS3215 Acceleration (0=제한없음, 클수록 빠름 1~254)  -> 속도튜닝
+  vmax_deg_s: 90        # 관절 속도 상한 (가장 많이 도는 관절 기준, deg/s). 12/08 텔레옵 90% 구간 98. --slow 는 1/3
+  amax_deg_s2: 360      # 가감속 (deg/s^2). --slow 는 1/3
+  track_abort_deg: 8    # 움직이는 중: 명령-실제 차이가 (이 값 + gain x 명령속도) 를 0.25초 넘게 벗어나면 충돌로 보고 정지
+  track_abort_gain: 0.2 #   90도/s 에서 26도, --slow(30도/s) 에서 14도. 12/08 텔레옵 빠를 때 차이 중앙값 13도
+  settle_abort_deg: 10  # 도착 후 0.6초가 지나도 이만큼 벌어져 있으면 막힘으로 보고 정지 (텔레옵 정지 시 99% 4도)
+  acceleration: 60      # STS3215 모터 내부 가속 제한 (0=제한없음, 1~254). 경로 속도는 vmax/amax 로 조절
   velocity: 0           # Goal_Velocity (0=최대)
   tol_transit: 6.0      # 허공 이동 도달 판정 (deg) - 크게 하면 빨라짐
   tol_fine: 1.5         # 하강/집기 직전 도달 판정 (deg)
   move_timeout: 3.0
-  skip_approach: false  # true: 접근점 생략하고 나르는 높이에서 바로 하강 (빠름, 덜 정확)
-  gripper_open: 45      # [보정] 0(닫힘)~100(열림). 큐브(2.5cm)보다 조금 넓게
+  gripper_open: 45      # [보정 12/08] 텔레옵 집기 직전 중앙값 39 (21~51) -> 위치 오차 여유로 45
   gripper_close: 0
   gripper_close_wait: 0.30
   gripper_open_wait: 0.10
-  grasp_min: 6          # [보정] 닫은 뒤 그리퍼 값이 이보다 크면 '큐브 잡힘'
+  grasp_min: 5          # [보정 12/08] 큐브 잡음 7.8~8.8, 빈손 닫힘 1~3 의 중간
   max_retries: 2
   reshoot_after_place: false   # true: 매번 놓은 뒤 재촬영 (큐브가 밀렸을 때 안전)
 
 # 촬영 자세: 카메라가 바구니를 볼 때 팔이 가리지 않는 자세 (모터 deg). --teach 로 측정
-# 아래 값은 URDF 상 툴이 베이스 앞 16cm, 높이 11cm 에 오는 자세 (반드시 실물 확인 후 --teach 값으로 교체)
-home_pose: {shoulder_pan: 0.0, shoulder_lift: -70.0, elbow_flex: 40.0, wrist_flex: 90.0, wrist_roll: 0.0, gripper: 30.0}
+# [보정 12/08] ep4 녹화 중 팔을 A4 쪽 위로 든 자세 (툴 x0.26 y-0.07 z0.20). 이 프레임에서 바구니 ROI 가림 없음 확인
+home_pose: {shoulder_pan: 15.8, shoulder_lift: -45.1, elbow_flex: 17.8, wrist_flex: 54.9, wrist_roll: 27.5, gripper: 45.0}
 
-# A4 위 놓는 자리 5개 [x, y] (m). --teach 로 A4 위치를 재서 입력
+# 종료 시 토크 OFF 전에 내려놓을 접힌 휴식 자세 (12/08 녹화 에피소드 시작 자세). 지우면 기존처럼 home 에서 토크 OFF
+rest_pose: {shoulder_pan: -9.9, shoulder_lift: -97.8, elbow_flex: 91.6, wrist_flex: 71.3, wrist_roll: -6.5, gripper: 2.0}
+
+# A4 위 놓는 자리 5개 [x, y] (m). [보정 12/08] 라이브 화면의 A4 를 H 로 변환해 바구니 쪽 가장자리에 배치 (가장자리에서 4cm 이상)
+# A4 를 옮기면 다시 정할 것
 place_slots:
-  - [0.20, -0.12]
-  - [0.24, -0.12]
-  - [0.20, -0.16]
-  - [0.24, -0.16]
-  - [0.22, -0.20]
+  - [0.19, -0.065]
+  - [0.24, -0.065]
+  - [0.29, -0.065]
+  - [0.215, -0.115]
+  - [0.265, -0.115]
 place_yaw: null         # 놓을 때 집게 방향 (deg). null = 집을 때 손목 각도 유지 (손목 회전 시간 절약)
 
 geometry:
   # 바구니 안쪽 네 구석 [x, y] (m). --teach 로 측정 후 python kinematics.py --reach 로 도달 확인
-  basket_corners_xy: []
+  # [12/08 근사] 바구니 ROI 를 10% 줄여 H 로 변환 (먼 쪽은 H 외삽이라 cm 단위 오차)
+  # 벽 충돌 검사(walls.py)는 data/basket_rim.json (--teach-basket 측정값)이 없으면 이 값을 벽으로 쓴다
+  basket_corners_xy: [[0.506, 0.517], [0.514, 0.178], [0.079, 0.118], [0.052, 0.338]]
+  wall_top_z: 0.09      # [측정 필요] 바구니 벽 윗면 높이 (책상 위 9cm 가정). 측정값이 있으면 그것을 씀
+  wall_clear_xy: 0.03   # 팔 위의 점이 벽에서 이 수평거리 안이고
+  wall_clear_z: 0.02    # 벽 윗면 + 이 높이보다 낮으면 충돌 위험 (추정 벽이면 수평 여유 +2cm)
 
 logging:
   trials_csv: logs/trials.csv

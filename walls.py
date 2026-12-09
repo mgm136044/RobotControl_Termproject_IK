@@ -1,0 +1,113 @@
+"""바구니 벽과 팔(링크·그리퍼·들고 있는 큐브)의 충돌 검사.
+
+벽 = 바구니 테두리 다각형의 각 변(로봇 x, y), 높이는 책상부터 wall_top_z 까지.
+팔 위의 점이 어느 변에서든 수평으로 clear_xy 안에 있고, 높이가 wall_top_z + clear_z 보다 낮으면 충돌로 본다.
+바구니 안쪽이라도 벽에서 떨어진 곳은 낮아도 괜찮다 (큐브를 집는 곳).
+
+테두리 위치는 data/basket_rim.json (python calib_homography.py --teach-basket 으로 측정)이 있으면 그것을,
+없으면 config.yaml geometry 의 추정값(basket_corners_xy, wall_top_z)을 쓰고 여유를 더 크게 잡는다.
+
+CLI:  python walls.py        # 지금 쓰는 벽 정보와 home/rest 자세 검사 결과 출력
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+RIM_PATH = HERE / "data" / "basket_rim.json"
+UNMEASURED_EXTRA_XY = 0.02      # 측정 안 한 추정 벽이면 수평 여유를 이만큼 더
+
+
+class Walls:
+    def __init__(self, rim_xy, top_z, clear_xy=0.03, clear_z=0.02, measured=False):
+        self.rim = np.asarray(rim_xy, float)
+        self.top = float(top_z)
+        self.measured = measured
+        self.clear_xy = float(clear_xy) + (0.0 if measured else UNMEASURED_EXTRA_XY)
+        self.clear_z = float(clear_z)
+        n = len(self.rim)
+        self.segs = [(self.rim[i], self.rim[(i + 1) % n]) for i in range(n)]
+
+    @classmethod
+    def from_config(cls, cfg):
+        g = cfg.get("geometry", {}) or {}
+        if RIM_PATH.exists():
+            d = json.load(open(RIM_PATH))
+            return cls(d["rim_xy"], d["wall_top_z"], g.get("wall_clear_xy", 0.03), g.get("wall_clear_z", 0.02), True)
+        rim = g.get("basket_corners_xy")
+        if not rim:
+            return None
+        return cls(rim, g.get("wall_top_z", 0.09), g.get("wall_clear_xy", 0.03), g.get("wall_clear_z", 0.02), False)
+
+    def describe(self):
+        src = "측정값 data/basket_rim.json" if self.measured else "추정값(config) - --teach-basket 으로 측정 권장"
+        return (f"바구니 벽: {src}, 윗면 z={self.top:.3f}m, 판정 여유 수평 {self.clear_xy * 100:.0f}cm / "
+                f"높이 {self.clear_z * 100:.0f}cm")
+
+    # ---------------------------------------------------------------- 팔 위의 점
+    @staticmethod
+    def arm_points(kin, q, holding=False, step=0.01):
+        """어깨(shoulder_lift)부터 툴까지 관절 사이를 step 간격으로 찍은 점 + 집게 끝 (+ 들고 있는 큐브 아래쪽)."""
+        frames, T = kin.fk_frames(q)
+        xyz = [p for name, p in frames if name != "shoulder_pan"]
+        pts = []
+        for a, b in zip(xyz[:-1], xyz[1:]):
+            n = max(int(np.linalg.norm(b - a) / step), 1)
+            pts += [a + (b - a) * t for t in np.linspace(0, 1, n + 1)]
+        tip, ax = T[:3, 3], T[:3, 2]               # ax: 집게가 향하는 방향
+        pts += [tip + ax * 0.01]
+        if holding:                                 # 2.5cm 큐브가 집게 사이에 매달림
+            pts += [tip + ax * s for s in (0.0125, 0.025)]
+        return np.array(pts)
+
+    def _dist_xy(self, P):
+        d = np.full(len(P), np.inf)
+        for a, b in self.segs:
+            ab = b - a
+            t = np.clip(((P[:, :2] - a) @ ab) / (ab @ ab), 0.0, 1.0)
+            d = np.minimum(d, np.linalg.norm(P[:, :2] - (a + t[:, None] * ab), axis=1))
+        return d
+
+    def check(self, kin, q, holding=False):
+        """충돌 위험이 있으면 dict(xyz, dist) (가장 벽에 가까운 점), 없으면 None."""
+        P = self.arm_points(kin, q, holding)
+        low = P[P[:, 2] < self.top + self.clear_z]
+        if not len(low):
+            return None
+        d = self._dist_xy(low)
+        i = int(np.argmin(d))
+        return dict(xyz=low[i], dist=float(d[i])) if d[i] < self.clear_xy else None
+
+    def check_path(self, kin, q_start, qs, holding=False, step_deg=3.0):
+        """q_start -> qs[0] -> ... 관절 직선 보간까지 촘촘히 검사. 첫 충돌 (index, info) 또는 None."""
+        prev = np.asarray(q_start, float)
+        for i, q in enumerate(qs):
+            q = np.asarray(q, float)
+            n = max(int(np.degrees(np.abs(q - prev).max()) / step_deg), 1)
+            for t in np.linspace(1.0 / n, 1.0, n):
+                hit = self.check(kin, prev + (q - prev) * t, holding)
+                if hit:
+                    return i, hit
+            prev = q
+        return None
+
+
+if __name__ == "__main__":
+    import yaml
+
+    from kinematics import SO101Kinematics
+    cfg = yaml.safe_load(open(HERE / "config.yaml"))
+    kin = SO101Kinematics.from_config(cfg)
+    w = Walls.from_config(cfg)
+    if w is None:
+        print("벽 정보 없음 (geometry.basket_corners_xy 또는 data/basket_rim.json 필요)")
+    else:
+        print(w.describe())
+        print("테두리 꼭짓점 xy:", np.round(w.rim, 3).tolist())
+        for name in ("home_pose", "rest_pose"):
+            if cfg.get(name):
+                q = kin.motor_to_q(cfg[name])
+                print(f"{name}: {'충돌 위험 ' + str(w.check(kin, q)) if w.check(kin, q) else '벽과 안 닿음'}")

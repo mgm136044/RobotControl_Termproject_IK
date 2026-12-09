@@ -10,6 +10,10 @@
   'u' : 마지막 점 삭제     'q' : 종료
   ※ 큐브 윗면을 보고 큐브 중심을 집는 자세로 보정하므로 높이(시차) 오차가 자동 보정된다.
 
+[바구니 벽 측정]  python calib_homography.py --teach-basket
+  토크 OFF. 그리퍼를 닫아 수직으로 세우고, 집게 끝을 바구니 테두리 윗면 꼭짓점 4곳에 둘레를 따라
+  차례로 대며 Enter -> data/basket_rim.json (run.py 벽 충돌 검사가 사용). 바구니를 옮기면 다시 측정.
+
 [티칭]  python calib_homography.py --teach
   토크 OFF, Enter 마다 모터 deg 와 FK (x,y,z) 출력 -> home_pose, place_slots, basket_corners 측정용
   'q' + Enter 종료. 결과는 logs/teach.txt 에 누적 저장.
@@ -58,6 +62,32 @@ def teach(cfg):
                 f.write(time.strftime("%H:%M:%S ") + line + "\n")
     finally:
         robot.disconnect()
+
+
+def teach_basket(cfg):
+    from robot_io import Robot
+    kin = SO101Kinematics.from_config(cfg)
+    robot = Robot(cfg["robot"]["port"], cfg["robot"]["id"])
+    robot.torque(False)
+    print("토크 OFF. 그리퍼를 닫고 수직으로 세워, 집게 끝을 바구니 테두리 윗면 꼭짓점에 대고 Enter.")
+    print("둘레를 따라 차례로 4곳 (예: 로봇 쪽 오른쪽 -> 먼 오른쪽 -> 먼 왼쪽 -> 로봇 쪽 왼쪽). q+Enter 취소")
+    pts = []
+    try:
+        while len(pts) < 4:
+            if input(f"꼭짓점 {len(pts) + 1}/4 > ").strip().lower() == "q":
+                return
+            T = kin.fk_motor(robot.read())
+            p = T[:3, 3]
+            pts.append(p.tolist())
+            print(f"  xyz = ({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f})" + ("  [주의] 그리퍼가 수직이 아님" if T[2, 2] > -0.9 else ""))
+    finally:
+        robot.disconnect()
+    top = float(np.mean([p[2] for p in pts]))
+    out = HERE / "data" / "basket_rim.json"
+    out.parent.mkdir(exist_ok=True)
+    json.dump({"rim_xy": [p[:2] for p in pts], "wall_top_z": top, "points_xyz": pts,
+               "measured": time.strftime("%Y-%m-%d %H:%M")}, open(out, "w"), indent=1)
+    print(f"저장: {out.relative_to(HERE)}  벽 윗면 z 평균 {top:.3f} (편차 {np.ptp([p[2] for p in pts]) * 100:.1f}cm)")
 
 
 def compute_H(points):
@@ -167,11 +197,14 @@ def calibrate(cfg, append):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--teach", action="store_true")
+    ap.add_argument("--teach-basket", action="store_true", help="바구니 테두리 4꼭짓점 측정 -> data/basket_rim.json")
     ap.add_argument("--append", action="store_true", help="기존 data/calib_points.json 에 이어서 기록")
     ap.add_argument("--recompute", action="store_true", help="저장된 점으로 H 만 다시 계산")
     a = ap.parse_args()
     cfg = load_cfg()
-    if a.teach:
+    if a.teach_basket:
+        teach_basket(cfg)
+    elif a.teach:
         teach(cfg)
     elif a.recompute:
         pts = json.load(open(PTS_PATH))

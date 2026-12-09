@@ -159,6 +159,22 @@ class SO101Kinematics:
             T = T @ make_T(np.eye(3), self.tool_offset)
         return T
 
+    def fk_frames(self, q):
+        """관절마다의 원점 위치 [(관절 이름, xyz)] 와 툴 T (충돌 검사용)."""
+        T = np.eye(4)
+        i = 0
+        out = []
+        for j in self.chain:
+            T = T @ j.T_origin
+            if j.type == "revolute":
+                T = T @ make_T(axis_angle_R(j.axis, q[i]), np.zeros(3))
+                i += 1
+            out.append((j.name, T[:3, 3].copy()))
+        if np.any(self.tool_offset):
+            T = T @ make_T(np.eye(3), self.tool_offset)
+            out.append(("tool_offset", T[:3, 3].copy()))
+        return out, T
+
     def fk_motor(self, motor: dict) -> np.ndarray:
         return self.fk(self.motor_to_q(motor))
 

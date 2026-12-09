@@ -13,7 +13,9 @@ ALL_JOINTS = ARM_JOINTS + ["gripper"]
 
 def _import_follower():
     errs = []
-    for mod in ("lerobot.robots.so101_follower", "lerobot.common.robots.so101_follower"):
+    # lerobot >= 0.4: so_follower / 0.3: so101_follower / 그 이전: common.robots
+    for mod in ("lerobot.robots.so_follower", "lerobot.robots.so101_follower",
+                "lerobot.common.robots.so101_follower"):
         try:
             m = __import__(mod, fromlist=["SO101Follower", "SO101FollowerConfig"])
             return m.SO101Follower, m.SO101FollowerConfig
@@ -23,7 +25,8 @@ def _import_follower():
 
 
 class Robot:
-    def __init__(self, port: str, robot_id: str = "my_so101", calibrate: bool = False):
+    def __init__(self, port: str, robot_id: str = "my_so101", calibrate: bool = False, configure: bool = True):
+        """configure=False: 통신만 연결 (토크·설정을 건드리지 않음. 팔이 토크로 버티고 있을 때 --rest 용)."""
         Follower, Cfg = _import_follower()
         try:
             cfg = Cfg(port=port, id=robot_id, use_degrees=True, cameras={})
@@ -32,7 +35,10 @@ class Robot:
                 "이 LeRobot 버전의 SO101FollowerConfig 에 use_degrees 옵션이 없습니다. "
                 "lerobot >= 0.3 으로 업데이트하세요.") from e
         self.robot = Follower(cfg)
-        self.robot.connect(calibrate=calibrate)
+        if configure:
+            self.robot.connect(calibrate=calibrate)    # LeRobot 설정 (잠깐 토크 OFF 후 다시 ON)
+        else:
+            self.robot.bus.connect()
         self.bus = self.robot.bus
         self._last_goal = None
 
@@ -54,6 +60,16 @@ class Robot:
 
     def torque(self, on: bool):
         (self.bus.enable_torque if on else self.bus.disable_torque)()
+
+    def safe_torque_on(self):
+        """목표 위치를 현재 위치로 맞춘 뒤 토크 ON (예전 목표로 튀지 않게)."""
+        cur = self.read()
+        self.bus.sync_write("Goal_Position", cur)
+        self.bus.enable_torque()
+
+    def hold_on_exit(self):
+        """종료할 때 토크를 끄지 않음 -> 팔이 그 자리에 고정 (충돌·Ctrl+C 정지 후 떨어지지 않게)."""
+        self.robot.config.disable_torque_on_disconnect = False
 
     # ---------------------------------------------------------------- 읽기/쓰기
     def read(self) -> dict:
