@@ -325,12 +325,20 @@ def camera_up_turns(mv: Mover, q0, x, y, z, yaw, others=()):
     except ReachError:
         return [0, 1, -1, 2, -2]
     cand = []
+    g = mv.cfg.get("geometry") or {}
+    away_n = None                                      # 벽 가까운 큐브: 손목 카메라가 벽 반대쪽(바구니 안쪽)을 향하는 방향을 먼저 (geometry.cam_away_from_wall)
+    if g.get("cam_away_from_wall") and mv.walls is not None:
+        rim = np.asarray(mv.walls.rim, float)
+        away_n = mv.kin.nearest_wall_normal(x, y, rim, g.get("cam_away_near_m", 0.08))
     for k in (0, 1, -1, 2, -2):
         qk = q.copy()
         qk[4] += k * math.pi / 2
         if mv.kin.lower[4] <= qk[4] <= mv.kin.upper[4]:
             T = mv.kin.fk(qk)
             up = float(Walls.CAM_DIR[0] * T[2, 0] + Walls.CAM_DIR[1] * T[2, 1])   # 카메라 쪽의 위쪽 성분: 1 = 정확히 위
+            if away_n is not None:                     # 카메라 쪽 수평 방향이 벽 안쪽 법선과 같은 쪽일수록 좋음 (1 = 벽 반대쪽)
+                side = Walls.CAM_DIR[0] * T[:2, 0] + Walls.CAM_DIR[1] * T[:2, 1]
+                up = float(side @ away_n) / max(float(np.linalg.norm(side)), 1e-6) + 0.5 * up
             jaw = T[:2, 0] / max(np.linalg.norm(T[:2, 0]), 1e-6)                  # 집게가 벌어지는 방향 (수평 성분)
             blocked = 0
             for ox, oy in others:                          # 집게 양쪽 자리에 옆 큐브가 있으면 밀게 됨
