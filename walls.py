@@ -36,6 +36,7 @@ class Walls:
     CAM_DIR = (-0.56, 0.83)
     # 벌어진 집게(움직이는 턱). geometry.jaw_check 가 켜져 있을 때만 검사 (setup() 이 채움). 12/09 연구실: 벌린 턱이 바구니 벽을 침
     # URDF: 턱 회전축은 툴 기준 x -2.8cm, 뒤로 7.5cm. 닫히면 턱 끝이 툴 원점, theta 만큼 벌리면 툴 -x 쪽으로 돈다
+    BODY_PTS = None               # (N,3) 툴 좌표의 실제 그리퍼 몸통 겉면 점. geometry.body_model: mesh 면 원통 고리 대신 씀
     JAW_OPEN_DEG = None           # None = 검사 안 함 (기존 동작)
     JAW_PIVOT = (-0.028, 0.075)   # (툴 x, 집게 끝에서 뒤로) m
     JAW_THICK = 0.012             # 턱 바깥면까지 두께
@@ -69,6 +70,12 @@ class Walls:
     def setup(cls, cfg):
         """벌어진 집게 검사 설정 (geometry.jaw_check). 벽을 화면에서 새로 찾아 Walls 를 다시 만들어도 유지되도록 클래스에 둔다."""
         g = cfg.get("geometry", {}) or {}
+        if g.get("body_model") == "mesh":
+            # SO-101 공개 3D 모델(TheRobotStudio/SO-ARM100 의 wrist_roll_follower_so101_v1 + sts3215 모터)을 툴 좌표로 옮겨
+            # 집게 끝에서 1cm 간격 단면의 볼록 껍질 점으로 줄인 것. 원통 고리(반지름 2.8cm)는 집게 옆 방향으로 1.5cm 과하게 봄
+            cls.BODY_PTS = np.load(HERE / "urdf" / "gripper_body_tool_pts.npy").astype(float)
+        else:
+            cls.BODY_PTS = None
         if g.get("jaw_check"):
             cls.JAW_OPEN_DEG = float(cfg["motion"]["gripper_open"]) * float(g.get("jaw_deg_per_unit", 1.29))
             cls.JAW_EXTRA_XY = float(g.get("jaw_wall_extra_xy", 0.0))
@@ -113,9 +120,13 @@ class Walls:
         tip, ax = T[:3, 3], T[:3, 2]               # ax: 집게가 향하는 방향
         pts += [tip + ax * 0.01]
         xa, ya = T[:3, 0], T[:3, 1]                 # 접근축에 수직인 두 방향
-        for back in Walls.BODY_BACK:                # 그리퍼 몸통 둘레
-            c = tip - ax * back
-            pts += [c + Walls.BODY_RADIUS * (np.cos(t) * xa + np.sin(t) * ya) for t in np.linspace(0, 2 * np.pi, 8, endpoint=False)]
+        if Walls.BODY_PTS is not None:              # 실제 그리퍼 몸통 모양
+            B = Walls.BODY_PTS
+            pts += list(tip + B[:, :1] * xa + B[:, 1:2] * ya + B[:, 2:3] * ax)
+        else:
+            for back in Walls.BODY_BACK:            # 그리퍼 몸통 둘레 (원통으로 어림)
+                c = tip - ax * back
+                pts += [c + Walls.BODY_RADIUS * (np.cos(t) * xa + np.sin(t) * ya) for t in np.linspace(0, 2 * np.pi, 8, endpoint=False)]
         for back in Walls.CAM_BACK:                 # 손목 카메라 (툴 +y 쪽)
             c = tip - ax * back
             side = Walls.CAM_DIR[0] * xa + Walls.CAM_DIR[1] * ya

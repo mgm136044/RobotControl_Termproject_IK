@@ -116,12 +116,15 @@ class Mover:
             qs.append(seed)
         return qs
 
-    def check(self, q0, qs, holding, what, transit=False):
-        """transit=True (벽을 넘어 다니는 이동): 빠르게 움직이며 처지므로 벽 위 높이·수평 여유를 더 크게 본다."""
+    def check(self, q0, qs, holding, what, transit=False, clear_xy=None):
+        """transit=True (벽을 넘어 다니는 이동): 빠르게 움직이며 처지므로 벽 위 높이·수평 여유를 더 크게 본다.
+        clear_xy: 수평 여유를 이 값으로 (추종의 작은 걸음용, geometry.servo_clear_xy)."""
         if self.walls is None:
             return
         w = self.walls
         keep = (w.clear_xy, w.clear_z)
+        if clear_xy is not None:
+            w.clear_xy = float(clear_xy)
         if transit:
             g = self.cfg.get("geometry") or {}
             w.clear_xy, w.clear_z = max(w.clear_xy, g.get("transit_clear_xy", 0.02)), max(w.clear_z, g.get("transit_clear_z", 0.025))

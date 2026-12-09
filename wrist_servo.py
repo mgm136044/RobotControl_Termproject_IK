@@ -489,7 +489,7 @@ class WristServo:
                 try:
                     p_try = T[:3, 3] + (p - T[:3, 3]) * frac
                     path = mv.line(mv.q, p_try, step=0.01)
-                    mv.check(mv.q, path, False, "추종 이동")
+                    mv.check(mv.q, path, False, "추종 이동", clear_xy=(mv.cfg.get("geometry") or {}).get("servo_clear_xy"))
                     break
                 except Exception as ex:  # noqa: BLE001  (run.ReachError: 벽·작업 범위)
                     path, why = None, str(ex)
