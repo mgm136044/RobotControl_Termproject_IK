@@ -87,13 +87,15 @@ class Mover:
     def tool(self, q):
         return self.kin.fk(q)[:3, 3]
 
-    def line(self, q0, p1, yaw_end=None, step=0.01, wall_normal=None, roll_turn=0):
+    def line(self, q0, p1, yaw_end=None, step=0.01, wall_normal=None, roll_turn=0, roll_abs=None):
         """q0 의 툴 위치에서 p1 까지 직선 위 IK 점들. 손목 roll 은 시작값에서 yaw_end 로 고르게 바꾼다.
         yaw_end 가 없으면 roll 을 그대로 유지한다 (수직 하강·상승 중 손목이 뒤집히지 않음)."""
         p0, p1 = self.tool(q0), np.asarray(p1, float)
         n = max(int(math.ceil(np.linalg.norm(p1 - p0) / step)), 1)
         r0 = float(q0[4])
         r1 = float(self.ik(*p1, yaw=yaw_end, seed=q0, wall_normal=wall_normal)[4]) if yaw_end is not None else r0
+        if roll_abs is not None:                       # 손목 각도를 직접 지정 (먼 큐브: 집게를 지면과 수평으로)
+            r1 = float(roll_abs)
         if roll_turn:                                  # 큐브는 90도 대칭 -> 손목을 90도 단위로 더 돌린 자세 (카메라가 벽을 피하게)
             r1 += roll_turn * math.pi / 2
             if not self.kin.lower[4] <= r1 <= self.kin.upper[4]:
@@ -272,14 +274,38 @@ def camera_up_turns(mv: Mover, q0, x, y, z, yaw):
     return [k for _, _, k in sorted(cand)] or [0]
 
 
+def flat_roll(mv: Mover, q0, x, y, z, yaw):
+    """많이 기울여 집어야 하는 먼 큐브용 손목 각도: 집게가 벌어지는 방향(툴 x)이 지면과 수평, 카메라 쪽(툴 +y)이 위.
+    기울기가 kinematics.flat_tilt_deg 보다 작으면 None (평소처럼 큐브 면에 맞춤)."""
+    try:
+        q = np.array(mv.ik(x, y, z, yaw=yaw, seed=q0), float)
+    except ReachError:
+        return None
+    T = mv.kin.fk(q)
+    tilt = math.degrees(math.acos(min(1.0, max(-1.0, -T[2, 2]))))
+    if tilt < mv.cfg["kinematics"].get("flat_tilt_deg", 40):
+        return None
+    best = None
+    for r in np.radians(np.arange(math.degrees(mv.kin.lower[4]), math.degrees(mv.kin.upper[4]), 2.0)):
+        qr = q.copy()
+        qr[4] = r
+        up = float(mv.kin.fk(qr)[2, 1])
+        if best is None or up > best[0] + 1e-6 or (abs(up - best[0]) < 1e-6 and abs(r - q[4]) < abs(best[1] - q[4])):
+            best = (up, float(r))
+    return best[1]
+
+
 def plan_pick(mv: Mover, q0, x, y, yaw, hover=False):
     """큐브 위(나르는 높이) -> 수직 하강 -> 수직 상승. 벽 검사까지 통과해야 반환 (실패 시 ReachError)."""
     m = mv.m
     zg = m["z_grasp"] + (0.01 if hover else 0.0)
     first = None
-    for turn in camera_up_turns(mv, q0, x, y, zg, yaw):
+    flat = flat_roll(mv, q0, x, y, zg, yaw)
+    options = ([("flat", flat)] if flat is not None else []) + [("turn", t) for t in camera_up_turns(mv, q0, x, y, zg, yaw)]
+    for kind, val in options:
         try:
-            over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=yaw, step=0.02, wall_normal=mv.wall_normal(x, y), roll_turn=turn)
+            over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=yaw, step=0.02, wall_normal=mv.wall_normal(x, y),
+                           roll_turn=val if kind == "turn" else 0, roll_abs=val if kind == "flat" else None)
             down = mv.line(over[-1], (x, y, zg), step=0.01)
             up = mv.line(down[-1], (x, y, m["z_carry"]), step=0.01)
             mv.check(q0, over, False, "큐브 위로")
@@ -309,11 +335,23 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
     over, down, up = plan
     mv.follow(over, grip=m["gripper_open"])
     if servo is not None:
+        from wrist_servo import learned_offset, log_offset
         goal = mv.tool(down[-1])
-        pre = (mv.cfg.get("servo") or {}).get("pre_height", 0.05)
-        mv.follow(mv.line(mv.q, (goal[0], goal[1], m["z_grasp"] + pre), step=0.01), tol=m["tol_fine"])
-        z_min = (mv.cfg.get("servo") or {}).get("z_min", 0.012)
-        if not servo.descend(mv, z_min, color=color):
+        sc = mv.cfg.get("servo") or {}
+        pre = sc.get("pre_height", 0.05)
+        z_min = sc.get("z_min", 0.012)
+        off = learned_offset(goal[0], goal[1]) if sc.get("use_learned_offset", True) else np.zeros(3)
+        start = np.array([goal[0] + off[0], goal[1] + off[1], max(goal[2] + off[2], z_min) + pre])    # 지난 추종들이 고친 만큼 미리 보정
+        try:
+            path = mv.line(mv.q, start, step=0.01)
+            mv.check(mv.q, path, False, "추종 시작 위치")
+        except ReachError:
+            path = mv.line(mv.q, (goal[0], goal[1], m["z_grasp"] + pre), step=0.01)
+        mv.follow(path, tol=sc.get("step_tol_deg", 2.5), timeout=0.4)
+        found = servo.descend(mv, z_min, color=color)
+        if found:
+            log_offset(goal[0], goal[1], goal, mv.kin.fk_motor(mv.robot.read())[:3, 3], color)
+        if not found:
             if hover or not (mv.cfg.get("servo") or {}).get("fallback_open_loop", False):
                 p = mv.tool(mv.q)
                 mv.follow(mv.line(mv.q, (p[0], p[1], m["z_carry"]), step=0.01))
@@ -346,7 +384,7 @@ def place(mv: Mover, slot):
     except ReachError as e:
         raise Abort(f"큐브를 든 채 놓기 경로가 막힘: {e}") from e
     mv.follow(over)
-    mv.follow(down)
+    mv.follow(down, tol=m["tol_fine"], timeout=1.0)      # 종이에 거의 닿을 때까지 정확히 내린 뒤 놓음 (높이서 놓으면 튕겨 나감)
     mv.robot.gripper(m["gripper_open"], wait=m["gripper_open_wait"])
     mv.follow(up)
 

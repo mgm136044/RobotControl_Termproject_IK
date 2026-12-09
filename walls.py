@@ -29,6 +29,7 @@ class Walls:
     CAM_BACK = (0.06, 0.09, 0.12)
     CAM_SIDE = (0.035, 0.06)      # 그리퍼 축에서 카메라 쪽으로 떨어진 거리 (m)
     CAM_HALF = 0.02               # 카메라 폭의 절반
+    CUBE_CLEAR_XY = 0.015         # 들고 있는 큐브와 벽 사이 수평 여유
     # 카메라가 달린 방향 (툴 x, y 성분). 12/08 텔레옵: 기울여 잡은 20회 모두 이 방향이 위를 향함 (툴 +x 에서 124도, 흩어짐 11도)
     CAM_DIR = (-0.56, 0.83)
 
@@ -81,9 +82,13 @@ class Walls:
             side = Walls.CAM_DIR[0] * xa + Walls.CAM_DIR[1] * ya
             across = -Walls.CAM_DIR[1] * xa + Walls.CAM_DIR[0] * ya
             pts += [c + side * d + across * h for d in Walls.CAM_SIDE for h in (-Walls.CAM_HALF, Walls.CAM_HALF)]
-        if holding:                                 # 2.5cm 큐브가 집게 사이에 매달림
-            pts += [tip + ax * s for s in (0.0125, 0.025)]
         return np.array(pts)
+
+    @staticmethod
+    def cube_points(kin, q):
+        """들고 있는 2.5cm 큐브의 아래쪽 점들 (팔과 달리 두께 여유가 필요 없어 더 작은 수평 여유로 검사)."""
+        T = kin.fk(q)
+        return np.array([T[:3, 3] + T[:3, 2] * s for s in (0.0125, 0.025)])
 
     def _dist_xy(self, P):
         d = np.full(len(P), np.inf)
@@ -95,13 +100,15 @@ class Walls:
 
     def check(self, kin, q, holding=False):
         """충돌 위험이 있으면 dict(xyz, dist) (가장 벽에 가까운 점), 없으면 None."""
-        P = self.arm_points(kin, q, holding)
-        low = P[P[:, 2] < self.top + self.clear_z]
-        if not len(low):
-            return None
-        d = self._dist_xy(low)
-        i = int(np.argmin(d))
-        return dict(xyz=low[i], dist=float(d[i])) if d[i] < self.clear_xy else None
+        for P, clear in ((self.arm_points(kin, q), self.clear_xy),) + (((self.cube_points(kin, q), self.CUBE_CLEAR_XY),) if holding else ()):
+            low = P[P[:, 2] < self.top + self.clear_z]
+            if not len(low):
+                continue
+            d = self._dist_xy(low)
+            i = int(np.argmin(d))
+            if d[i] < clear:
+                return dict(xyz=low[i], dist=float(d[i]))
+        return None
 
     def check_path(self, kin, q_start, qs, holding=False, step_deg=3.0):
         """q_start -> qs[0] -> ... 관절 직선 보간까지 촘촘히 검사. 첫 충돌 (index, info) 또는 None."""

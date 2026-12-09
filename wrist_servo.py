@@ -18,6 +18,8 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 SERVO_PATH = HERE / "data" / "wrist_servo.json"
+STEP_LOG = HERE / "data" / "servo_steps.jsonl"      # 추종 한 걸음마다 (실제 이동량, 화면 오차 변화) -> --refit 로 M 다시 맞춤
+OFFSET_LOG = HERE / "data" / "servo_offsets.jsonl"  # 큐브마다 (위 카메라 예측 위치, 추종이 끝난 위치) -> 출발 위치 미리 보정
 _K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 
 
@@ -187,11 +189,22 @@ class WristServo:
         self.Minv = np.linalg.inv(self.M)
         self.log = []
 
-    def see(self, color=None, last=None, settle=0.2):
+    def see(self, color=None, last=None, settle=None):
         import time
-        time.sleep(settle)
-        img = self.cam.read(flush=4)
-        return pick_det(self.det.detect(img), img, self.t, color, last), img
+        time.sleep(self.c.get("settle_s", 0.08) if settle is None else settle)
+        img = self.cam.read(flush=self.c.get("flush", 2))
+        dets = self.det.detect(img)
+        b = pick_det(dets, img, self.t, color, last)
+        if b is None:                                        # 왜 못 봤는지 나중에 확인할 수 있게 저장
+            d = HERE / "logs" / "img"
+            d.mkdir(parents=True, exist_ok=True)
+            vis = img.copy()
+            for k in dets:
+                x, y, w, h = [int(v) for v in k["box"]]
+                cv2.rectangle(vis, (x, y), (x + w, y + h), (0, 255, 0), 2)
+                cv2.putText(vis, str(box_color(img, k["box"])), (x + 4, y + 22), 0, 0.7, (0, 255, 0), 2)
+            cv2.imwrite(str(d / f"wrist_miss_{time.strftime('%H%M%S')}_{color}.jpg"), vis)
+        return b, img
 
     def descend(self, mv, z_min, color=None, max_iter=14, verbose=True):
         """mv.q 에서 시작. 맞으면 True. 큐브를 못 보거나 너무 멀리 고쳐야 하면 False."""
@@ -200,6 +213,7 @@ class WristServo:
         max_step, max_total = self.c.get("max_step_mm", 12.0), self.c.get("max_total_xy_mm", 80.0)
         p_start = mv.tool(mv.q)
         last = None
+        prev = None                                          # (오차, 실제 툴 자세) 직전 값
         for it in range(max_iter):
             b, img = self.see(color, last)
             if b is None:
@@ -208,6 +222,12 @@ class WristServo:
                 return False
             last = b
             e = err3(b, self.t)
+            T_now = mv.kin.fk_motor(mv.robot.read())         # 명령이 아니라 실제로 와 있는 자세
+            if prev is not None:
+                moved = prev[1][:3, :3].T @ (T_now[:3, 3] - prev[1][:3, 3]) * 1000.0
+                with open(STEP_LOG, "a") as f:
+                    f.write(json.dumps(dict(d=moved.tolist(), de=(e - prev[0]).tolist(), color=color)) + "\n")
+            prev = (e, T_now)
             e_use = e.copy()
             if np.linalg.norm(e[:2]) > self.c.get("center_first_px", 90):    # 많이 어긋났으면 다가가기보다 가운데 맞추기 먼저
                 e_use[2] = 0.0                                                #   (같이 하면 큐브가 화면 밖으로 나감, 12/09 초록)
@@ -217,6 +237,7 @@ class WristServo:
                 print(f"    [추종 {it}] 큐브 ({b['u']:.0f},{b['v']:.0f}) 크기 {b['s']:.0f} | 오차 좌우 {e[0]:+.0f}px 상하 {e[1]:+.0f}px 크기 {e[2]:+.0f}% "
                       f"-> 남은 이동 x{step[0]:+.0f} y{step[1]:+.0f} z{step[2]:+.0f} mm")
             if np.linalg.norm(e[:2]) < tol_px and abs(e[2]) < tol_s:
+                mv.follow([mv.q], tol=mv.m["tol_fine"], timeout=0.5)     # 닫기 전에만 정밀 정지
                 return True
             step = gain * step
             n = np.linalg.norm(step)
@@ -231,13 +252,13 @@ class WristServo:
                 return False
             path = mv.line(mv.q, p, step=0.005)
             mv.check(mv.q, path, False, "추종 이동")
-            mv.follow(path, tol=mv.m["tol_fine"], timeout=0.8)
+            mv.follow(path, tol=self.c.get("step_tol_deg", 2.5), timeout=0.35)   # 중간 걸음은 대충 멈추고 바로 다시 봄
         b, _ = self.see(color, last)
         return b is not None and np.linalg.norm(err3(b, self.t)[:2]) < 1.5 * tol_px
 
 
 # ---------------------------------------------------------------- 보정 (실제 로봇을 조금씩 움직여 J, D 측정)
-def calibrate(color=None, slow=True):
+def calibrate(color=None, slow=True, a_n=16):
     import time
 
     import yaml
@@ -311,24 +332,36 @@ def calibrate(color=None, slow=True):
             raise SystemExit(f"손목 화면에서 {c} 큐브를 못 찾음 (위 카메라 좌표가 너무 어긋났거나 검출 실패)")
         print(f"  시작: 큐브 ({f0[0]:.0f},{f0[1]:.0f}) 크기 {f0[2]:.0f}  (목표 ({tgt['u']:.0f},{tgt['v']:.0f}) 크기 {tgt['s']:.0f})")
         E = lambda f: err3(dict(u=f[0], v=f[1], s=f[2]), T3)
-        cols, raw, PROBE = [], {}, 12.0
-        for name, d in (("x", [PROBE, 0, 0]), ("y", [0, PROBE, 0]), ("z", [0, 0, PROBE])):
-            fa = measure()
-            move_tool(d)
-            fb = measure()
-            move_tool([-v for v in d])
-            fc = measure()
-            if fa is None or fb is None or fc is None:
-                raise SystemExit(f"{name} 방향 이동 중 큐브를 놓침")
-            go, back = (E(fb) - E(fa)) / PROBE, (E(fb) - E(fc)) / PROBE     # 가는 길과 돌아온 길 (유격 평균)
-            cols.append((go + back) / 2)
-            raw[name] = dict(before=fa.tolist(), moved=fb.tolist(), back=fc.tolist())
-            print(f"  툴 {name} +{PROBE:.0f}mm: 좌우 {(E(fb) - E(fa))[0]:+.0f}px 상하 {(E(fb) - E(fa))[1]:+.0f}px 크기 {(E(fb) - E(fa))[2]:+.0f}% | 돌아온 뒤 남은 차이 ({(E(fc) - E(fa))[0]:+.0f}, {(E(fc) - E(fa))[1]:+.0f}, {(E(fc) - E(fa))[2]:+.0f})")
-        M = np.array(cols).T
+        rng = np.random.default_rng(0)
+        T0 = kin.fk(mv.q)
+        D, DE, pos = [], [], np.zeros(3)
+        f_prev, T_prev = f0, kin.fk_motor(robot.read())
+        for i in range(a_n):
+            tgt_p = np.clip(rng.uniform(-14, 14, 3), [-14, -14, -6], [14, 14, 14])    # 시작점 기준 툴 좌표 (mm), 아래로는 14 까지
+            move_tool((tgt_p - pos).tolist())
+            pos = tgt_p
+            f = measure(2)
+            T_now = kin.fk_motor(robot.read())
+            if f is None:
+                print(f"  {i}: 큐브를 놓침 -> 이 걸음은 버림")
+                f_prev = None
+                continue
+            if f_prev is not None:
+                D.append(T_prev[:3, :3].T @ (T_now[:3, 3] - T_prev[:3, 3]) * 1000.0)       # 실제로 움직인 양 (툴 좌표)
+                DE.append(E(f) - E(f_prev))
+            f_prev, T_prev = f, T_now
+        D, DE = np.array(D), np.array(DE)
+        M = np.linalg.lstsq(D, DE, rcond=None)[0].T
+        res = DE - D @ M.T
         cond = np.linalg.cond(M)
+        print(f"걸음 {len(D)}개로 맞춤. 남은 오차(표준편차): 좌우 {res[:, 0].std():.0f}px 상하 {res[:, 1].std():.0f}px 크기 {res[:, 2].std():.1f}%")
         print(f"M (오차/mm, 열 = 툴 x y z) =\n{np.round(M, 2)}\n조건수 {cond:.1f}")
-        if cond > 40:
-            raise SystemExit("측정값이 이상함 (세 방향이 화면에서 구분되지 않음) -> 저장 안 함")
+        with open(STEP_LOG, "a") as fh:
+            for dd, de in zip(D, DE):
+                fh.write(json.dumps(dict(d=dd.tolist(), de=de.tolist(), color=c, src="calib")) + "\n")
+        raw = dict(n=len(D))
+        if len(D) < 8 or cond > 40:
+            raise SystemExit("측정값이 부족하거나 이상함 -> 저장 안 함")
         d = load_servo()
         d.setdefault("calib", {})[det.name] = dict(M=M.tolist(), raw=raw, time=time.strftime("%Y-%m-%d %H:%M"))
         save_servo(d)
@@ -350,6 +383,50 @@ def calibrate(color=None, slow=True):
         wcam.release()
 
 
+def refit(min_move=2.0):
+    """지금까지 쌓인 추종 걸음(실제 이동량, 화면 오차 변화)으로 M 을 다시 맞춘다."""
+    rows = [json.loads(x) for x in open(STEP_LOG)] if STEP_LOG.exists() else []
+    D = np.array([r["d"] for r in rows]); DE = np.array([r["de"] for r in rows])
+    if len(D):
+        keep = (np.linalg.norm(D, axis=1) > min_move) & (np.linalg.norm(D, axis=1) < 40) & (np.abs(DE[:, 2]) < 80)
+        D, DE = D[keep], DE[keep]
+    if len(D) < 12:
+        print(f"걸음 {len(D)}개 - 12개 이상 쌓인 뒤 다시")
+        return
+    M = np.linalg.lstsq(D, DE, rcond=None)[0].T
+    for _ in range(2):                                       # 크게 벗어난 걸음(큐브가 바뀜 등) 빼고 다시
+        r = np.linalg.norm((DE - D @ M.T) / np.array([40, 40, 8]), axis=1)
+        k = r < 2.5
+        if k.sum() >= 12:
+            M = np.linalg.lstsq(D[k], DE[k], rcond=None)[0].T
+    res = DE[k] - D[k] @ M.T
+    print(f"걸음 {int(k.sum())}/{len(D)}개로 맞춤. 남은 오차: 좌우 {res[:, 0].std():.0f}px 상하 {res[:, 1].std():.0f}px 크기 {res[:, 2].std():.1f}% | 조건수 {np.linalg.cond(M):.1f}")
+    print(np.round(M, 2))
+    d = load_servo()
+    name = "yolo" if "yolo" in (d.get("calib") or {}) else "mask"
+    d["calib"][name]["M_prev"] = d["calib"][name].get("M")
+    d["calib"][name]["M"] = M.tolist()
+    save_servo(d)
+    print("저장:", SERVO_PATH.name)
+
+
+def learned_offset(x, y, min_n=4):
+    """지난 추종들이 위 카메라 예측에서 평균적으로 얼마나 고쳤는지 (dx, dy, dz) m. 가까운 큐브의 기록에 더 큰 무게."""
+    if not OFFSET_LOG.exists():
+        return np.zeros(3)
+    R = np.array([[r["x"], r["y"], r["dx"], r["dy"], r["dz"]] for r in map(json.loads, open(OFFSET_LOG))][-60:])
+    if len(R) < min_n:
+        return np.zeros(3)
+    w = np.exp(-((R[:, 0] - x) ** 2 + (R[:, 1] - y) ** 2) / (2 * 0.08 ** 2)) + 0.05
+    return (R[:, 2:] * w[:, None]).sum(0) / w.sum()
+
+
+def log_offset(x, y, p_pred, p_final, color=None):
+    d = np.asarray(p_final) - np.asarray(p_pred)
+    with open(OFFSET_LOG, "a") as f:
+        f.write(json.dumps(dict(x=float(x), y=float(y), dx=float(d[0]), dy=float(d[1]), dz=float(d[2]), color=color)) + "\n")
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
@@ -357,11 +434,14 @@ if __name__ == "__main__":
     ap.add_argument("--calib", action="store_true", help="실제 로봇을 조금씩 움직여 화면-집게 관계 측정")
     ap.add_argument("--color", help="--calib 에 쓸 큐브 색 (기본: 가장 가까운 안전한 큐브)")
     ap.add_argument("--fast", action="store_true", help="--calib 를 보통 속도로")
+    ap.add_argument("--refit", action="store_true", help="쌓인 추종 걸음 기록으로 화면-집게 관계(M) 다시 맞춤")
     a = ap.parse_args()
     if a.fit_target:
         fit_target(a.fit_target)
     if a.calib:
         calibrate(a.color, slow=not a.fast)
-    if not a.fit_target and not a.calib:
+    if a.refit:
+        refit()
+    if not a.fit_target and not a.calib and not a.refit:
         print(__doc__)
         print(json.dumps(load_servo(), indent=1)[:1200])
