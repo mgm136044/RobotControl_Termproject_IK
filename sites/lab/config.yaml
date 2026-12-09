@@ -181,6 +181,9 @@ geometry:
   # [12/09] 바구니 테두리는 실행할 때마다 위 카메라 화면에서 찾는다 (basket_vision.py). 바구니가 움직여도 반영됨.
   rim_from_camera: true
   rim_white_desk: true        # [연구실 12/09] 책상까지 흰색: 바구니를 '책상이 살짝 더 누렇다'(Lab b)로 가름 (basket_vision.WHITE_DESK)
+  rim_max_angle_deg: 15       # [연구실 12/09 밤] 찾은 테두리가 15도 넘게 돌아가 있으면 그 화면은 버리고 다시 찍음 (한 화면에서 45도 돌아간 테두리가 나왔음)
+  rim_mag_range: [1.0, 1.10]  #   아래 모서리로 잰 배율이 이 범위 밖이면 버림 (연구실 실측 1.02~1.05)
+  require_walls: true         #   테두리를 못 찾으면 시작하지 않음 (연구실은 저장된 벽 위치가 없어 벽 검사 없이 움직이게 됨)
   wall_roll_from_rim: true    # [연구실 12/09] 벽 가까운 큐브의 집게 방향 규칙(kinematics.wall_aware_roll)을 화면에서 찾은 테두리로 적용
   wall_roll_inset: 0.025      #   테두리 선에서 안쪽 벽 아래까지
   cam_away_from_wall: true    # [연구실 12/09 밤] 벽에서 8cm 안 큐브: 손목 카메라가 벽 반대쪽(바구니 안)을 향하는 손목 방향을 먼저 고름 (사용자 제안)

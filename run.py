@@ -295,15 +295,40 @@ def shoot(cam, H, ccfg, cfg, tag, img=None, det: Detector | None = None):
     return dets
 
 
-def find_basket(img, H, cfg, ccfg, walls):
-    """위 카메라 화면에서 바구니 테두리를 찾아 (벽, 인식 영역)을 갱신. 못 찾으면 받은 것을 그대로 돌려줌."""
+def rim_ok(r, g):
+    """찾은 테두리가 그럴듯한지 (geometry.rim_max_angle_deg, rim_mag_range 가 있을 때만 검사)."""
+    if r is None:
+        return False
+    rim = np.asarray(r["rim_xy"], float)
+    ang = abs(math.degrees(math.atan2(*(rim[1] - rim[0])[::-1])))
+    ang = min(ang, 180 - ang)
+    if g.get("rim_max_angle_deg") is not None and ang > g["rim_max_angle_deg"]:
+        print(f"[주의] 바구니 테두리가 {ang:.0f}도 돌아가 보임 -> 이 화면은 버림")
+        return False
+    lo, hi = g.get("rim_mag_range") or (0, 9)
+    if r.get("mag_measured") and not lo <= r["mag"] <= hi:
+        print(f"[주의] 테두리 배율 {r['mag']:.3f} 가 범위 밖 -> 이 화면은 버림")
+        return False
+    return True
+
+
+def find_basket(img, H, cfg, ccfg, walls, cam=None):
+    """위 카메라 화면에서 바구니 테두리를 찾아 (벽, 인식 영역)을 갱신. 못 찾으면 받은 것을 그대로 돌려줌.
+    cam 을 주면 이상한 결과(rim_ok 실패)일 때 새 화면으로 3번까지 다시 찾는다."""
     g = cfg.get("geometry") or {}
     if not g.get("rim_from_camera"):
         return walls, ccfg
     try:
         import basket_vision as bv
         bv.WHITE_DESK = bool(g.get("rim_white_desk"))
-        r = bv.detect_rim(img, H, tuple(g.get("basket_size", (0.435, 0.29))), inset=0.0, mag=g.get("rim_mag"))
+        for k in range(4 if cam is not None else 1):
+            if k:
+                time.sleep(0.15)
+                img = cam.read()
+            r = bv.detect_rim(img, H, tuple(g.get("basket_size", (0.435, 0.29))), inset=0.0, mag=g.get("rim_mag"))
+            if rim_ok(r, g):
+                break
+            r = None
         if r is None:
             print("[주의] 화면에서 바구니 테두리를 못 찾음 -> 저장된 벽 위치 사용")
             return walls, ccfg
@@ -730,7 +755,10 @@ def main():
     log = TrialLog(cfg["logging"]["trials_csv"])
     robot.set_motion_params(acceleration=m.get("acceleration"), velocity=m.get("velocity"))
     robot.torque(True)
-    walls, ccfg = find_basket(cam.read(), H, cfg, ccfg, walls)      # 팔이 휴식 자세일 때(바구니를 가리지 않음) 테두리 찾기
+    walls, ccfg = find_basket(cam.read(), H, cfg, ccfg, walls, cam=cam)      # 팔이 휴식 자세일 때(바구니를 가리지 않음) 테두리 찾기
+    if walls is None and (cfg.get("geometry") or {}).get("require_walls"):
+        robot.torque(False)
+        raise SystemExit("바구니 테두리를 못 찾아 벽 검사를 할 수 없음 -> 안전을 위해 시작하지 않음 (바구니 위치·조명 확인 후 다시)")
     mv = Mover(robot, kin, cfg, walls, slow=args.slow)
     print(walls.describe() if walls else "[주의] 벽 정보 없음 -> 벽 충돌 검사 안 함")
     print(f"속도 상한 {mv.vmax:.0f}도/s, 가속 {mv.amax:.0f}도/s^2" + (" (--slow)" if args.slow else ""))
