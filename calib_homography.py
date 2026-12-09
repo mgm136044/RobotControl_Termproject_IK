@@ -69,13 +69,22 @@ def teach_basket(cfg):
     kin = SO101Kinematics.from_config(cfg)
     robot = Robot(cfg["robot"]["port"], cfg["robot"]["id"])
     robot.torque(False)
-    print("토크 OFF. 그리퍼를 닫고 수직으로 세워, 집게 끝을 바구니 테두리 윗면 꼭짓점에 대고 Enter.")
-    print("둘레를 따라 차례로 4곳 (예: 로봇 쪽 오른쪽 -> 먼 오른쪽 -> 먼 왼쪽 -> 로봇 쪽 왼쪽). q+Enter 취소")
-    pts = []
+    print("토크 OFF. 그리퍼를 닫고 수직으로 세워, 집게 끝을 바구니 테두리 윗면에 대고 Enter.")
+    print("팔이 닿는 테두리만 한 방향으로 따라가며 2곳 이상 (꺾이는 모서리는 꼭 포함).")
+    print("  예: A4 쪽 벽의 닿는 가장 먼 곳 -> 로봇 쪽 오른쪽 모서리 -> 로봇 쪽 왼쪽 모서리 -> 왼쪽 벽의 닿는 가장 먼 곳")
+    print("  d+Enter 끝내기 (4곳을 다 돌아 닫힌 테두리면 c+Enter),  q+Enter 취소")
+    pts, closed = [], False
     try:
-        while len(pts) < 4:
-            if input(f"꼭짓점 {len(pts) + 1}/4 > ").strip().lower() == "q":
+        while True:
+            k = input(f"점 {len(pts) + 1} > ").strip().lower()
+            if k == "q":
                 return
+            if k in ("d", "c"):
+                if len(pts) < 2:
+                    print("  2곳 이상 필요")
+                    continue
+                closed = k == "c"
+                break
             T = kin.fk_motor(robot.read())
             p = T[:3, 3]
             pts.append(p.tolist())
@@ -85,7 +94,7 @@ def teach_basket(cfg):
     top = float(np.mean([p[2] for p in pts]))
     out = HERE / "data" / "basket_rim.json"
     out.parent.mkdir(exist_ok=True)
-    json.dump({"rim_xy": [p[:2] for p in pts], "wall_top_z": top, "points_xyz": pts,
+    json.dump({"rim_xy": [p[:2] for p in pts], "wall_top_z": top, "points_xyz": pts, "closed": closed,
                "measured": time.strftime("%Y-%m-%d %H:%M")}, open(out, "w"), indent=1)
     print(f"저장: {out.relative_to(HERE)}  벽 윗면 z 평균 {top:.3f} (편차 {np.ptp([p[2] for p in pts]) * 100:.1f}cm)")
 

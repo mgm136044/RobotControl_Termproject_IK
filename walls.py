@@ -22,10 +22,13 @@ UNMEASURED_EXTRA_XY = 0.02      # 측정 안 한 추정 벽이면 수평 여유�
 
 
 class Walls:
-    # 손목 카메라 부피: 집게 끝에서 접근축 반대로 back(m) 지점들 둘레에 반지름 radius(m) 고리
-    #   12/09 추종 보정에서 카메라~큐브 거리 약 9cm 로 측정. 어느 쪽에 달렸든 덮도록 사방에 둔다
+    # 그리퍼 몸통: 집게 끝에서 접근축 반대로 BODY_BACK(m) 지점 둘레에 반지름 BODY_RADIUS 고리
+    # 손목 카메라: 그리퍼 왼쪽(툴 +y: 모든 관절 0 인 정면 자세에서 로봇 왼쪽)에 고정. 12/09 측정 카메라~큐브 약 9cm
+    BODY_BACK = (0.05, 0.09)
+    BODY_RADIUS = 0.028
     CAM_BACK = (0.06, 0.09, 0.12)
-    CAM_RADIUS = 0.045
+    CAM_SIDE = (0.035, 0.06)      # 그리퍼 축에서 카메라 쪽으로 떨어진 거리 (m)
+    CAM_HALF = 0.02               # 카메라 폭의 절반
 
     def __init__(self, rim_xy, top_z, clear_xy=0.03, clear_z=0.02, measured=False):
         self.rim = np.asarray(rim_xy, float)
@@ -41,7 +44,10 @@ class Walls:
         g = cfg.get("geometry", {}) or {}
         if RIM_PATH.exists():
             d = json.load(open(RIM_PATH))
-            return cls(d["rim_xy"], d["wall_top_z"], g.get("wall_clear_xy", 0.03), g.get("wall_clear_z", 0.02), True)
+            w = cls(d["rim_xy"], d["wall_top_z"], g.get("wall_clear_xy", 0.03), g.get("wall_clear_z", 0.02), True)
+            if not d.get("closed", True):          # 팔이 닿는 테두리만 잰 열린 선: 마지막 점과 첫 점을 잇지 않음
+                w.segs = w.segs[:-1]
+            return w
         rim = g.get("basket_corners_xy")
         if not rim:
             return None
@@ -65,9 +71,12 @@ class Walls:
         tip, ax = T[:3, 3], T[:3, 2]               # ax: 집게가 향하는 방향
         pts += [tip + ax * 0.01]
         xa, ya = T[:3, 0], T[:3, 1]                 # 접근축에 수직인 두 방향
-        for back in Walls.CAM_BACK:                 # 손목 카메라와 그리퍼 몸통 둘레
+        for back in Walls.BODY_BACK:                # 그리퍼 몸통 둘레
             c = tip - ax * back
-            pts += [c + Walls.CAM_RADIUS * (np.cos(t) * xa + np.sin(t) * ya) for t in np.linspace(0, 2 * np.pi, 8, endpoint=False)]
+            pts += [c + Walls.BODY_RADIUS * (np.cos(t) * xa + np.sin(t) * ya) for t in np.linspace(0, 2 * np.pi, 8, endpoint=False)]
+        for back in Walls.CAM_BACK:                 # 손목 카메라 (툴 +y 쪽)
+            c = tip - ax * back
+            pts += [c + ya * d + xa * h for d in Walls.CAM_SIDE for h in (-Walls.CAM_HALF, Walls.CAM_HALF)]
         if holding:                                 # 2.5cm 큐브가 집게 사이에 매달림
             pts += [tip + ax * s for s in (0.0125, 0.025)]
         return np.array(pts)

@@ -87,13 +87,17 @@ class Mover:
     def tool(self, q):
         return self.kin.fk(q)[:3, 3]
 
-    def line(self, q0, p1, yaw_end=None, step=0.01, wall_normal=None):
+    def line(self, q0, p1, yaw_end=None, step=0.01, wall_normal=None, roll_turn=0):
         """q0 의 툴 위치에서 p1 까지 직선 위 IK 점들. 손목 roll 은 시작값에서 yaw_end 로 고르게 바꾼다.
         yaw_end 가 없으면 roll 을 그대로 유지한다 (수직 하강·상승 중 손목이 뒤집히지 않음)."""
         p0, p1 = self.tool(q0), np.asarray(p1, float)
         n = max(int(math.ceil(np.linalg.norm(p1 - p0) / step)), 1)
         r0 = float(q0[4])
         r1 = float(self.ik(*p1, yaw=yaw_end, seed=q0, wall_normal=wall_normal)[4]) if yaw_end is not None else r0
+        if roll_turn:                                  # 큐브는 90도 대칭 -> 손목을 90도 단위로 더 돌린 자세 (카메라가 벽을 피하게)
+            r1 += roll_turn * math.pi / 2
+            if not self.kin.lower[4] <= r1 <= self.kin.upper[4]:
+                raise ReachError(f"손목 회전 한계 (roll {math.degrees(r1):.0f}도)")
         qs, seed = [], np.array(q0, float)
         for i in range(1, n + 1):
             seed = seed.copy()
@@ -252,13 +256,21 @@ def plan_pick(mv: Mover, q0, x, y, yaw, hover=False):
     """큐브 위(나르는 높이) -> 수직 하강 -> 수직 상승. 벽 검사까지 통과해야 반환 (실패 시 ReachError)."""
     m = mv.m
     zg = m["z_grasp"] + (0.01 if hover else 0.0)
-    over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=yaw, step=0.02, wall_normal=mv.wall_normal(x, y))
-    down = mv.line(over[-1], (x, y, zg), step=0.01)
-    up = mv.line(down[-1], (x, y, m["z_carry"]), step=0.01)
-    mv.check(q0, over, False, "큐브 위로")
-    mv.check(over[-1], down, False, "내려가기")
-    mv.check(down[-1], up, not hover, "들어올리기")
-    return over, down, up
+    first = None
+    for turn in (0, 1, -1, 2, -2):          # 벽에 걸리면 손목을 90도씩 돌려 본다 (손목 카메라가 벽 반대쪽으로)
+        try:
+            over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=yaw, step=0.02, wall_normal=mv.wall_normal(x, y), roll_turn=turn)
+            down = mv.line(over[-1], (x, y, zg), step=0.01)
+            up = mv.line(down[-1], (x, y, m["z_carry"]), step=0.01)
+            mv.check(q0, over, False, "큐브 위로")
+            mv.check(over[-1], down, False, "내려가기")
+            mv.check(down[-1], up, not hover, "들어올리기")
+            if turn:
+                print(f"    손목을 {turn * 90:+d}도 돌려 벽을 피함")
+            return over, down, up
+        except ReachError as e:
+            first = first or e
+    raise first
 
 
 def plan_place(mv: Mover, q0, slot):
