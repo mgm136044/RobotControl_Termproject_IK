@@ -360,8 +360,8 @@ def calibrate(color=None, slow=True, a_n=16):
             for dd, de in zip(D, DE):
                 fh.write(json.dumps(dict(d=dd.tolist(), de=de.tolist(), color=c, src="calib")) + "\n")
         raw = dict(n=len(D))
-        if len(D) < 8 or cond > 40:
-            raise SystemExit("측정값이 부족하거나 이상함 -> 저장 안 함")
+        if len(D) < 8 or cond > 40 or res[:, 0].std() > 45 or res[:, 1].std() > 45:
+            raise SystemExit("측정값이 부족하거나 맞춘 뒤 오차가 큼(추적 대상이 바뀌었을 수 있음) -> 저장 안 함")
         d = load_servo()
         d.setdefault("calib", {})[det.name] = dict(M=M.tolist(), raw=raw, time=time.strftime("%Y-%m-%d %H:%M"))
         save_servo(d)
