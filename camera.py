@@ -103,6 +103,13 @@ class Camera:
         self._th = threading.Thread(target=loop, daemon=True)
         self._th.start()
 
+    def peek(self):
+        """기다리지 않고 지금 가진 최신 프레임 (스트림 모드). 스트림이 아니면 read()."""
+        if getattr(self, "_run", False) and getattr(self, "_latest", None) is not None:
+            with self._cond:
+                return self._latest.copy()
+        return self.read()
+
     def read(self, flush=3):
         """버퍼에 쌓인 이전 프레임을 버리고 최신 프레임 반환."""
         if getattr(self, "_run", False):

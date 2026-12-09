@@ -481,10 +481,12 @@ class WristServo:
             else:
                 boost = 1.0
             prev_e = cmp
-            step = gain * boost * step
+            first = it == 0 and self.c.get("first_step_max_mm")   # 첫 걸음만 크게 (첫 화면의 남은 이동 40~46mm 가 20+20 으로 잘려 늘 3걸음, Fable 검토)
+            step = (self.c.get("first_step_gain", gain) if first else gain) * boost * step
             n = np.linalg.norm(step)
-            if n > max_step:
-                step *= max_step / n
+            lim = float(self.c.get("first_step_max_mm")) if first else max_step
+            if n > lim:
+                step *= lim / n
             _t = _time.perf_counter()
             T = mv.kin.fk(mv.q)
             p = T[:3, 3] + T[:3, :3] @ (step / 1000.0)
