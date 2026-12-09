@@ -230,6 +230,10 @@ def pick_det(dets, img, t, color=None, last=None):
             dets = same
         elif last is None:
             return None                                  # 처음부터 목표 색이 안 보이면 다른 큐브를 따라가지 않음
+        else:                                            # 색 판별이 잠깐 흔들린 경우만 허용: 직전 자리 바로 그 상자
+            dets = [d for d in dets if np.hypot(d["u"] - last["u"], d["v"] - last["v"]) < 0.35 * last["s"]]
+            if not dets:
+                return None                              # 옆 큐브로 갈아타지 않음 (12/09: 파랑 대신 빨강을 집음)
     if last is not None:
         return min(dets, key=lambda d: np.hypot(d["u"] - last["u"], d["v"] - last["v"]))
     return min(dets, key=lambda d: np.linalg.norm(err3(d, t)[:2]))
@@ -296,6 +300,10 @@ class WristServo:
         prev = None                                          # (오차, 실제 툴 자세) 직전 값
         for it in range(max_iter):
             b, img = self.see(color, last)
+            for _ in range(2 if it == 0 else 0):             # 첫 화면은 팔이 아직 덜 멈췄을 수 있음 (12/09: 흔들린 화면으로 3번 실패) -> 잠깐 기다려 다시 봄
+                if b is not None:
+                    break
+                b, img = self.see(color, last, settle=0.3)
             if b is None:
                 if verbose:
                     print(f"    [추종 {it}] 손목 화면에 {color or '큐브'} 없음")
@@ -341,7 +349,7 @@ class WristServo:
             for frac in (1.0, 0.5):                          # 벽에 걸리면 절반만 움직여 봄
                 try:
                     p_try = T[:3, 3] + (p - T[:3, 3]) * frac
-                    path = mv.line(mv.q, p_try, step=0.005)
+                    path = mv.line(mv.q, p_try, step=0.01)
                     mv.check(mv.q, path, False, "추종 이동")
                     break
                 except Exception as ex:  # noqa: BLE001  (run.ReachError: 벽·작업 범위)
