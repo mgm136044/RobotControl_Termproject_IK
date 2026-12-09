@@ -98,7 +98,11 @@ def main():
         cv2.putText(vis, txt, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2)
         cv2.imshow(win, vis)
         key = cv2.waitKey(15) & 0xFF
-        if key in (ord("q"), 27) or cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+        try:                                       # Qt 창은 X 로 닫으면 -1 대신 오류를 냄
+            closed = cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1
+        except cv2.error:
+            closed = True
+        if key in (ord("q"), 27) or closed:
             break
         if key == ord("e"):
             blend = not blend

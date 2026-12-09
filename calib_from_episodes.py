@@ -24,6 +24,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
+import site_paths
 from detect import COLOR_ORDER, detect_pixels, load_colors
 from kinematics import ARM_JOINTS, SO101Kinematics
 
@@ -137,7 +138,7 @@ def main():
     args = ap.parse_args()
 
     import yaml
-    cfg = yaml.safe_load(open(HERE / "config.yaml"))
+    cfg = yaml.safe_load(open(site_paths.P("config.yaml")))
     kin = SO101Kinematics.from_config(cfg)
     ccfg = load_colors()
     events = []
@@ -189,12 +190,12 @@ def main():
     print(f"  놓을 때 툴 z: 중앙값 {np.median(rel_z):.3f} (범위 {rel_z.min():.3f}~{rel_z.max():.3f})  -> z_release")
 
     if args.write:
-        Hp = HERE / "H.npy"
+        Hp = site_paths.P("H.npy")
         if Hp.exists():
-            shutil.copy(Hp, HERE / "H_prev.npy")
+            shutil.copy(Hp, site_paths.P("H_prev.npy"))
             print("\n기존 H.npy -> H_prev.npy")
         np.save(Hp, H)
-        out = HERE / "data" / "calib_points_episodes.json"
+        out = site_paths.P("data/calib_points_episodes.json")
         out.parent.mkdir(exist_ok=True)
         json.dump(dict(repo_ids=args.repo_id, roi=ccfg["roi"], events=events,
                        kept_basket=kb.tolist(), kept_paper=ka.tolist()), open(out, "w"), indent=1)

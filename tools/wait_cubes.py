@@ -11,10 +11,11 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import run  # noqa: E402
+import site_paths  # noqa: E402
 from detect import detect_pixels, load_colors  # noqa: E402
 
-cfg = yaml.safe_load(open(ROOT / "config.yaml"))
-c0, H = load_colors(), np.load(ROOT / "H.npy")
+cfg = yaml.safe_load(open(site_paths.P("config.yaml")))
+c0, H = load_colors(), np.load(site_paths.P("H.npy"))
 cap = cv2.VideoCapture(cfg["camera"]["index"], cv2.CAP_V4L2)
 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
 cap.set(3, 640)

@@ -19,6 +19,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import site_paths
+
 HERE = Path(__file__).resolve().parent
 DIR = Path("/dev/shm/ik_live") if Path("/dev/shm").is_dir() else HERE / "logs" / "live"
 SHAPE = (480, 640, 3)
@@ -159,7 +161,7 @@ def viewer():
     dev = "GPU " + torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
     det = WristDetector(verbose=False)
     ccfg = load_colors()
-    H = np.load(HERE / "H.npy") if (HERE / "H.npy").exists() else None
+    H = np.load(site_paths.P("H.npy")) if site_paths.P("H.npy").exists() else None
     tgt0 = ((load_servo().get("target") or {}).get(det.name) or {})
     top, wrist = FrameSub("top"), FrameSub("wrist")
     win = "IK live: top | wrist (q quit)"

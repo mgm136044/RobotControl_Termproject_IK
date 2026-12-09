@@ -63,7 +63,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--images", nargs="+", required=True, help="이미지 glob (여러 개 가능)")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--colors", default=str(ROOT / "colors.json"))
+    ap.add_argument("--colors", default=None, help="기본: 지금 장소의 colors.json")
     ap.add_argument("--val-frac", type=float, default=0.2)
     ap.add_argument("--val-images", nargs="*", default=[], help="검증용으로 따로 둘 이미지 glob (있으면 val-frac 무시)")
     ap.add_argument("--expect", type=int, default=0, help="사진당 기대 큐브 수 (다르면 flag)")

@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
+os.environ.setdefault("IK_SITE", "classroom")   # 시험 사진·기대값이 강의실(12/08) 기준 -> 강의실 보정 파일로 고정
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 

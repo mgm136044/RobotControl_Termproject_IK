@@ -34,7 +34,7 @@ def rand_jitter(img, rng):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True, help="autolabel_hsv.py 의 --out 폴더")
-    ap.add_argument("--colors", default=str(ROOT / "colors.json"))
+    ap.add_argument("--colors", default=None, help="기본: 지금 장소의 colors.json")
     ap.add_argument("--jitter", type=int, default=3)
     ap.add_argument("--synth", type=int, default=200)
     ap.add_argument("--max-cubes", type=int, default=9)

@@ -66,8 +66,10 @@ class Camera:
         if getattr(self, "_run", False):
             t0 = time.monotonic() + 0.035                  # 노출 시간만큼 뒤에 찍힌 프레임
             with self._cond:
-                if not self._cond.wait_for(lambda: self._t >= t0, timeout=1.0) and self._latest is None:
+                fresh = self._cond.wait_for(lambda: self._t >= t0, timeout=1.0)
+                if not fresh and self._latest is None:
                     raise RuntimeError("카메라 프레임 읽기 실패")
+                self.stale = not fresh                       # True: 1초 동안 새 프레임이 안 와서 옛 화면을 돌려줌 (USB 끊김 등)
                 return self._latest.copy()
         for _ in range(flush):
             self.cap.grab()

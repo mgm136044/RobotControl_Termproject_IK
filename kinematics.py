@@ -330,7 +330,9 @@ class SO101Kinematics:
 
 
 # ---------------------------------------------------------------- CLI
-def load_config(path=HERE / "config.yaml"):
+def load_config(path=None):
+    import site_paths
+    path = path or site_paths.P("config.yaml")
     import yaml
     with open(path) as f:
         return yaml.safe_load(f)
@@ -342,7 +344,8 @@ def _fmt(motor):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default=str(HERE / "config.yaml"))
+    import site_paths
+    ap.add_argument("--config", default=str(site_paths.P("config.yaml")))
     ap.add_argument("--fk", nargs=5, type=float, metavar="DEG")
     ap.add_argument("--ik", nargs=4, type=float, metavar=("X", "Y", "Z", "YAW"))
     ap.add_argument("--reach", action="store_true")

@@ -29,6 +29,7 @@ import yaml
 from detect import (COLOR_ORDER, detect, detect_pixels, draw, draw_instances, instances_to_legacy,
                     instances_to_robot, load_colors)
 from detector import Detector
+import site_paths
 from kinematics import ARM_JOINTS, SO101Kinematics
 from walls import Walls
 
@@ -228,7 +229,7 @@ class TrialLog:
     FIELDS = ["run_id", "time", "color", "x", "y", "yaw", "attempt", "success", "elapsed_s", "note"]
 
     def __init__(self, path):
-        self.path = HERE / path
+        self.path = site_paths.P(path) if path in site_paths.SITE_FILES else HERE / path   # 실행 기록도 장소별
         self.path.parent.mkdir(parents=True, exist_ok=True)
         new = not self.path.exists()
         self.f = open(self.path, "a", newline="")
@@ -601,8 +602,8 @@ def main():
     ap.add_argument("--slow", action="store_true", help="속도·가속도 1/3 (첫 테스트용)")
     ap.add_argument("--stop-on-fail", action="store_true", help="집기 실패·건너뛴 큐브가 생기면 바로 마무리")
     ap.add_argument("--no-servo", action="store_true", help="손목 카메라 추종 끄기 (위 카메라 좌표만 사용)")
-    ap.add_argument("--H", default=str(HERE / "H.npy"), help="호모그래피 파일 (기본 H.npy)")
-    ap.add_argument("--config", default=str(HERE / "config.yaml"))
+    ap.add_argument("--H", default=str(site_paths.P("H.npy")), help="호모그래피 파일 (기본: 지금 장소의 H.npy)")
+    ap.add_argument("--config", default=str(site_paths.P("config.yaml")))
     args = ap.parse_args()
 
     cfg = yaml.safe_load(open(args.config))
@@ -670,6 +671,9 @@ def main():
         while slot_i < min(n_target, len(slots)):
             todo = {c: v for c, v in dets.items() if c not in done and tries[c] <= m["max_retries"]}
             if not todo:
+                if args.hover and done:                     # 멈춰 보기는 한 바퀴만 (재촬영하면 큐브가 그대로 있어 끝없이 반복됨)
+                    print("멈춰 보기 한 바퀴 끝")
+                    break
                 if shots > 4:
                     print("더 이상 찾을 큐브 없음")
                     break

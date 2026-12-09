@@ -16,10 +16,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import site_paths
+
 HERE = Path(__file__).resolve().parent
-SERVO_PATH = HERE / "data" / "wrist_servo.json"
-STEP_LOG = HERE / "data" / "servo_steps.jsonl"      # 추종 한 걸음마다 (실제 이동량, 화면 오차 변화) -> --refit 로 M 다시 맞춤
-OFFSET_LOG = HERE / "data" / "servo_offsets.jsonl"  # 큐브마다 (위 카메라 예측 위치, 추종이 끝난 위치) -> 출발 위치 미리 보정
+SERVO_PATH = site_paths.P("data/wrist_servo.json")
+STEP_LOG = site_paths.P("data/servo_steps.jsonl")     # 추종 한 걸음마다 (실제 이동량, 화면 오차 변화) -> --refit 로 M 다시 맞춤
+OFFSET_LOG = site_paths.P("data/servo_offsets.jsonl") # 큐브마다 (위 카메라 예측 위치, 추종이 끝난 위치) -> 출발 위치 미리 보정
 _K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 
 
@@ -186,7 +188,7 @@ def fit_target(repo_id=None, cam_key="observation.images.wrist"):
     """텔레옵 에피소드에서 '그리퍼를 닫는 순간' 손목 화면의 큐브 위치·크기 -> 추종 목표 (검출기별로 저장).
     data/calib_points_episodes.json (calib_from_episodes.py --write) 의 집기 순간을 쓴다. 집게 기울기에 따른 변화도 함께 맞춘다."""
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
-    cp = json.load(open(HERE / "data" / "calib_points_episodes.json"))
+    cp = json.load(open(site_paths.P("data/calib_points_episodes.json")))
     ev = [e for e in cp["events"] if e.get("color") and "index" in e and (repo_id is None or e.get("repo") == repo_id)]
     dss = {}
     d = load_servo()
@@ -217,6 +219,48 @@ def fit_target(repo_id=None, cam_key="observation.images.wrist"):
         d["target"][backend] = t
         print(f"목표({backend}): 기울기 {tilt0:.0f}도에서 중심 ({t['u']:.0f}, {t['v']:.0f}) 크기 {t['s']:.0f} px, 기울기 1도당 ({co[0][0]:+.2f}, {co[0][1]:+.2f}, {co[0][2]:+.2f}), "
               f"흩어짐 ±({t['std'][0]:.0f}, {t['std'][1]:.0f}, {t['std'][2]:.0f}), 집기 {t['n']}/{len(ev)}회")
+    save_servo(d)
+
+
+def fit_target_images(color=None, min_n=6):
+    """텔레옵 녹화 없이 추종 목표 맞추기: calib_auto.py / calib_homography.py 가 '집게를 벌린 채 큐브를 집는 자세'에서
+    저장한 손목 사진(data/calib_wrist, data/calib_points.json 의 wrist_img)을 쓴다. 저장 형식은 fit_target 과 같다."""
+    pts = [p for p in json.load(open(site_paths.P("data/calib_points.json"))) if p.get("wrist_img")]
+    wdir = site_paths.D("data/calib_wrist")
+    d = load_servo()
+    d.setdefault("target", {})
+    for backend in ("mask", "yolo"):
+        det = WristDetector(backend=backend, verbose=False)
+        if det.name != backend:
+            continue
+        F, tilt = [], []
+        for p in pts:
+            img = cv2.imread(str(wdir / p["wrist_img"]))
+            if img is None:
+                continue
+            b = det.detect(img)
+            if color:
+                b = [k for k in b if box_color(img, k["box"]) == color]
+            if b:
+                b = max(b, key=lambda k: k["s"])
+                F.append([b["u"], b["v"], b["s"]])
+                tilt.append(float(np.degrees(np.arccos(np.clip(-p["tilt_z"], -1, 1)))))
+        if len(F) < min_n:
+            print(f"목표({backend}): 큐브가 보인 사진이 {len(F)}/{len(pts)}장뿐 -> 저장 안 함")
+            continue
+        F, tilt = np.array(F), np.array(tilt)
+        tilt0 = float(np.median(tilt))
+        A = np.c_[tilt - tilt0, np.ones(len(tilt))]
+        keep = np.ones(len(F), bool)
+        for _ in range(2):
+            co = np.linalg.lstsq(A[keep], F[keep], rcond=None)[0]
+            r = F - A @ co
+            keep = (np.abs(r) < 2.5 * r[keep].std(0) + 1e-6).all(1)
+        t = dict(u=float(co[1][0]), v=float(co[1][1]), s=float(co[1][2]), tilt0=tilt0, tilt_slope=[float(x) for x in co[0]],
+                 std=[float(x) for x in r[keep].std(0)], n=int(keep.sum()), src="calib_wrist")
+        d["target"][backend] = t
+        print(f"목표({backend}): 기울기 {tilt0:.0f}도에서 중심 ({t['u']:.0f}, {t['v']:.0f}) 크기 {t['s']:.0f} px, 기울기 1도당 ({co[0][0]:+.2f}, {co[0][1]:+.2f}, {co[0][2]:+.2f}), "
+              f"흩어짐 ±({t['std'][0]:.0f}, {t['std'][1]:.0f}, {t['std'][2]:.0f}), 사진 {t['n']}/{len(pts)}장")
     save_servo(d)
 
 
@@ -294,6 +338,9 @@ class WristServo:
         import time
         time.sleep(self.c.get("settle_s", 0.08) if settle is None else settle)
         img = self.cam.read(flush=self.c.get("flush", 2))
+        if getattr(self.cam, "stale", False):                # 카메라가 멈춰 옛 화면이 온 경우: 그 화면으로 움직이지 않음 (12/09 연구실: 같은 값이 5걸음 반복)
+            print("    [추종] 손목 카메라 화면이 멈춤 -> 이번 화면은 쓰지 않음")
+            return None, img
         dets = self.det.detect(img)
         b = pick_det(dets, img, self.t, color, last)
         if b is None:                                        # 왜 못 봤는지 나중에 확인할 수 있게 저장
@@ -343,11 +390,21 @@ class WristServo:
                 with open(STEP_LOG, "a") as f:
                     f.write(json.dumps(dict(d=moved.tolist(), de=(e - prev[0]).tolist(), color=color)) + "\n")
             prev = (e, T_now)
-            e_use = e.copy()
-            center = np.linalg.norm(e[:2]) > self.c.get("center_first_px", 90)
-            if center:                                       # 많이 어긋났으면 다가가기보다 가운데 맞추기 먼저 (12/09 초록)
-                e_use[2] = 0.0
-            step = -(self.Minv @ e_use)                      # 목표까지 남은 이동 (툴 x, y, z mm)
+            lateral = self.c.get("center_mode", "pixel") == "lateral"
+            if lateral:
+                # 남은 이동을 통째로 구한 뒤, 옆으로 많이 가야 하면 옆 이동만 먼저 하고 내려가지 않는다.
+                # (기존 방식은 '크기는 그대로 두고 화면 가운데로' 를 풀어서, 비스듬한 카메라 때문에 옆으로 4~6cm 돌아갔다 옴
+                #  -> 12/09 연구실: 그 사이 벌린 집게가 바구니 벽을 침)
+                step = -(self.Minv @ e)
+                center = float(np.hypot(step[0], step[1])) > self.c.get("center_first_mm", 10.0)
+                if center:
+                    step[2] = 0.0
+            else:
+                e_use = e.copy()
+                center = np.linalg.norm(e[:2]) > self.c.get("center_first_px", 90)
+                if center:                                   # 많이 어긋났으면 다가가기보다 가운데 맞추기 먼저 (12/09 초록)
+                    e_use[2] = 0.0
+                step = -(self.Minv @ e_use)                  # 목표까지 남은 이동 (툴 x, y, z mm)
             phase = "center" if center else "approach"
             self.log.append(dict(it=it, u=b["u"], v=b["v"], s=b["s"], e=e.tolist(), step=step.tolist()))
             import live
@@ -358,14 +415,18 @@ class WristServo:
             if np.linalg.norm(e[:2]) < tol_px and abs(e[2]) < tol_s:
                 mv.follow([mv.q], tol=mv.m["tol_fine"], timeout=0.5)     # 닫기 전에만 정밀 정지
                 return True
-            if prev_e is not None and float(prev_e[:2] @ e[:2]) < 0 and np.linalg.norm(e[:2]) > 0.5 * np.linalg.norm(prev_e[:2]):
+            # 진동·정체 판정에 쓰는 벡터: 기존 방식은 화면 오차(px), lateral 방식은 남은 이동(mm. 옆 이동 단계에서는 옆 성분만)
+            cmp = (step[:2].copy() if center else step.copy()) if lateral else e[:2]
+            if lateral and prev_e is not None and len(prev_e) != len(cmp):
+                prev_e = None                                # 단계가 바뀌면 비교하지 않음
+            if prev_e is not None and float(prev_e @ cmp) < 0 and np.linalg.norm(cmp) > 0.5 * np.linalg.norm(prev_e):
                 gain *= 0.5                                  # 목표를 지나쳐 반대편으로 넘어감(진동) -> 걸음을 줄임 (12/09 빨강)
                 boost = 1.0
-            elif prev_e is not None and float(prev_e[:2] @ e[:2]) > 0 and np.linalg.norm(e[:2]) > 0.75 * np.linalg.norm(prev_e[:2]):
+            elif prev_e is not None and float(prev_e @ cmp) > 0 and np.linalg.norm(cmp) > 0.75 * np.linalg.norm(prev_e):
                 boost = min(boost * 1.7, 4.0)                # 움직이라고 했는데 그대로 -> 작은 명령이 마찰에 묻힘. 걸음을 키움 (12/09 초록: 3~4mm 앞에서 4초 정지)
             else:
                 boost = 1.0
-            prev_e = e
+            prev_e = cmp
             step = gain * boost * step
             n = np.linalg.norm(step)
             if n > max_step:
@@ -408,10 +469,10 @@ def calibrate(color=None, slow=True, a_n=16):
     from kinematics import SO101Kinematics
     from robot_io import Robot
     from walls import Walls
-    cfg = yaml.safe_load(open(HERE / "config.yaml"))
+    cfg = yaml.safe_load(open(site_paths.P("config.yaml")))
     sc = cfg.get("servo") or {}
     kin, walls, m = SO101Kinematics.from_config(cfg), Walls.from_config(cfg), cfg["motion"]
-    H, ccfg = np.load(HERE / "H.npy"), load_colors()
+    H, ccfg = np.load(site_paths.P("H.npy")), load_colors()
     det = WristDetector(backend=sc.get("detector", "auto"))
     tgt = (load_servo().get("target") or {}).get(det.name)
     if not tgt:
@@ -474,9 +535,12 @@ def calibrate(color=None, slow=True, a_n=16):
         rng = np.random.default_rng(0)
         T0 = kin.fk(mv.q)
         D, DE, pos = [], [], np.zeros(3)
+        down_mm = float(np.clip((sc.get("pre_height", 0.05) - 0.022) * 1000.0, 2.0, 14.0))
+        ABS = []                                             # 걸음별 절대값 (나중에 잘린 걸음·밀린 걸음을 가려내려고 남김)
         f_prev, T_prev = f0, kin.fk_motor(robot.read())
         for i in range(a_n):
-            tgt_p = np.clip(rng.uniform(-14, 14, 3), [-14, -14, -6], [14, 14, 14])    # 시작점 기준 툴 좌표 (mm), 아래로는 14 까지
+            # 시작점 기준 툴 좌표 (mm). 아래로는 집게 끝이 큐브 윗면보다 위에 있을 만큼만 (12/09 연구실: 14mm 내려갔다가 집게가 큐브를 밀어 측정이 틀어짐)
+            tgt_p = np.clip(rng.uniform(-14, 14, 3), [-14, -14, -6], [14, 14, down_mm])
             move_tool((tgt_p - pos).tolist())
             pos = tgt_p
             f = measure(2)
@@ -489,7 +553,12 @@ def calibrate(color=None, slow=True, a_n=16):
                 D.append(T_prev[:3, :3].T @ (T_now[:3, 3] - T_prev[:3, 3]) * 1000.0)       # 실제로 움직인 양 (툴 좌표)
                 DE.append(E(f) - E(f_prev))
             f_prev, T_prev = f, T_now
+            b_ = state["last"]["box"]
+            ABS.append(dict(i=i, pos=(T0[:3, :3].T @ (T_now[:3, 3] - T0[:3, 3]) * 1000.0).tolist(), f=[float(v) for v in f], box=[float(v) for v in b_],
+                            clip=bool(b_[0] <= 2 or b_[1] <= 2 or b_[0] + b_[2] >= 638 or b_[1] + b_[3] >= 478)))
         D, DE = np.array(D), np.array(DE)
+        with open(STEP_LOG.with_name("servo_calib_abs.jsonl"), "a") as fh:
+            fh.write(json.dumps(dict(time=time.strftime("%Y-%m-%d %H:%M"), color=c, f0=[float(v) for v in f0], steps=ABS)) + "\n")
         M = np.linalg.lstsq(D, DE, rcond=None)[0].T
         res = DE - D @ M.T
         cond = np.linalg.cond(M)
@@ -570,6 +639,7 @@ if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--fit-target", metavar="REPO_ID", help="텔레옵 에피소드에서 추종 목표(잡는 순간 화면 위치) 추정")
+    ap.add_argument("--fit-target-images", action="store_true", help="보정 때 저장한 손목 사진(data/calib_wrist)으로 추종 목표 추정 (텔레옵 녹화가 없을 때)")
     ap.add_argument("--calib", action="store_true", help="실제 로봇을 조금씩 움직여 화면-집게 관계 측정")
     ap.add_argument("--color", help="--calib 에 쓸 큐브 색 (기본: 가장 가까운 안전한 큐브)")
     ap.add_argument("--fast", action="store_true", help="--calib 를 보통 속도로")
@@ -577,10 +647,12 @@ if __name__ == "__main__":
     a = ap.parse_args()
     if a.fit_target:
         fit_target(None if a.fit_target == "all" else a.fit_target)
+    if a.fit_target_images:
+        fit_target_images(a.color)
     if a.calib:
         calibrate(a.color, slow=not a.fast)
     if a.refit:
         refit()
-    if not a.fit_target and not a.calib and not a.refit:
+    if not a.fit_target and not a.fit_target_images and not a.calib and not a.refit:
         print(__doc__)
         print(json.dumps(load_servo(), indent=1)[:1200])

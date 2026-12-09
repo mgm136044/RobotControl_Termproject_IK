@@ -14,6 +14,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import site_paths
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -23,9 +25,23 @@ def _proj(H, uv):
 
 def _mask(img):
     hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
-    m = ((hsv[..., 1] < 60) & (hsv[..., 2] > 150)).astype(np.uint8) * 255
+    white = (hsv[..., 1] < 60) & (hsv[..., 2] > 150)
+    white_desk = white.mean() > 0.45
+    if white_desk:
+        # 책상까지 흰색(연구실): 책상은 바구니·종이보다 살짝 누렇다 -> 흰 화소 안에서 노란 기(Lab b)로 다시 가름.
+        # 차이가 8비트로 2~4단계뿐이라 실수로 넓게 평균한 뒤 계산한다 (8비트 그대로 가르면 화면마다 테두리가 10cm 씩 흔들림, 12/09)
+        lb = cv2.cvtColor(cv2.blur(img.astype(np.float32) / 255.0, (11, 11)), cv2.COLOR_BGR2LAB)[..., 2]
+        v = lb[white]
+        lo, hi = np.percentile(v, [1, 99])
+        q = np.clip((v - lo) / max(hi - lo, 1e-6) * 255, 0, 255).astype(np.uint8)
+        t, _ = cv2.threshold(q.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        white &= lb <= lo + t / 255.0 * (hi - lo)
+    m = white.astype(np.uint8) * 255
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))   # 큐브·작은 구멍 메우기
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    if white_desk:                                           # 책상 위 그림자·반사가 바구니에 가늘게 붙는 것을 떼어냄
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41)))
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (51, 51)))
     n, lab, st, _ = cv2.connectedComponentsWithStats(m)
     best = None
     for i in range(1, n):
@@ -120,7 +136,7 @@ def floor_roi_px(rim_xy, H, taper=0.02):
 
 def draw(img, r):
     vis = img.copy()
-    H = np.load(HERE / "H.npy")
+    H = np.load(site_paths.P("H.npy"))
     nad, rim = np.float64(r["nadir"]), np.float64(r["rim_xy"])
     top_px = _proj(np.linalg.inv(H), nad + (rim - nad) * r["mag"])          # 테두리 높이에서 보이는 자리
     cv2.polylines(vis, [np.int32(top_px)], True, (0, 0, 255), 2)
@@ -131,11 +147,11 @@ def draw(img, r):
 if __name__ == "__main__":
     import yaml
     from camera import Camera
-    cfg = yaml.safe_load(open(HERE / "config.yaml"))
+    cfg = yaml.safe_load(open(site_paths.P("config.yaml")))
     cam = Camera(cfg["camera"]["index"], cfg["camera"]["width"], cfg["camera"]["height"])
     img = cam.read()
     cam.release()
-    r = detect_rim(img, np.load(HERE / "H.npy"), tuple((cfg.get("geometry") or {}).get("basket_size", (0.435, 0.29))))
+    r = detect_rim(img, np.load(site_paths.P("H.npy")), tuple((cfg.get("geometry") or {}).get("basket_size", (0.435, 0.29))))
     print(r)
     if r:
         (HERE / "logs" / "img").mkdir(parents=True, exist_ok=True)
