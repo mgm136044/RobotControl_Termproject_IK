@@ -70,6 +70,10 @@ class Walls:
     def setup(cls, cfg):
         """벌어진 집게 검사 설정 (geometry.jaw_check). 벽을 화면에서 새로 찾아 Walls 를 다시 만들어도 유지되도록 클래스에 둔다."""
         g = cfg.get("geometry", {}) or {}
+        cam = g.get("wrist_cam") or {}                     # 손목 카메라 치수 (없으면 클래스 기본 어림값)
+        cls.CAM_BACK = tuple(cam.get("back", (0.06, 0.09, 0.12)))
+        cls.CAM_SIDE = tuple(cam.get("side", (0.035, 0.06)))
+        cls.CAM_HALF = float(cam.get("half_width", 0.02))
         if g.get("body_model") == "mesh":
             # SO-101 공개 3D 모델(TheRobotStudio/SO-ARM100 의 wrist_roll_follower_so101_v1 + sts3215 모터)을 툴 좌표로 옮겨
             # 집게 끝에서 1cm 간격 단면의 볼록 껍질 점으로 줄인 것. 원통 고리(반지름 2.8cm)는 집게 옆 방향으로 1.5cm 과하게 봄

@@ -56,6 +56,14 @@ _HUE_NAMES = list(HUE_CENTER)
 _HUE_EDGES = [-30, 7, 20, 33, 72, 150]                   # 색 사이 경계 (빨강은 150 이상을 -30~0 으로 접음)
 
 
+def set_hues(center=None, edges=None):
+    """장소마다 다른 손목 카메라 색 기준 (servo.hue_center / servo.hue_edges). 주지 않으면 그대로."""
+    if center:
+        HUE_CENTER.update({k: float(v) for k, v in center.items()})
+    if edges:
+        _HUE_EDGES[:] = [float(v) for v in edges]
+
+
 def hue_class(hsv):
     """HSV 그림 -> 화소별 색 번호 (0 빨강 ~ 4 파랑, 채도·밝기가 낮으면 -1)."""
     h = hsv[..., 0].astype(np.int16)
@@ -358,6 +366,7 @@ class WristServo:
         self.cam = cam
         global SIZE_FROM_AREA
         SIZE_FROM_AREA = float(self.c.get("size_area_k", 1.075)) if self.c.get("size_mode") == "area" else 0.0
+        set_hues(self.c.get("hue_center"), self.c.get("hue_edges"))
         self.det = det or WristDetector(weights=HERE / self.c.get("weights", "models/wrist_yolo.pt"), backend=self.c.get("detector", "auto"))
         d = load_servo()
         t = (d.get("target") or {}).get(self.det.name)
