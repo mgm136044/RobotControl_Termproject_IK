@@ -61,6 +61,10 @@ class Mover:
         self.track_gain = m.get("track_abort_gain", 0.2)
         self.settle_abort = m.get("settle_abort_deg", 10)
         self.max_track = 0.0
+        # 처짐 보정: 모터 P 게인이 낮아 중력으로 2~4도 못 미친 채 멈춘다(12/09 실측). 정밀 정지 때 모자란 만큼 명령에 더한다
+        self.bias = np.zeros(len(ARM_JOINTS))
+        self.bias_gain = m.get("sag_gain", 0.35)
+        self.bias_max = m.get("sag_max_deg", 6.0)
         self.q = kin.motor_to_q(robot.read()) if robot else kin.motor_to_q(cfg["home_pose"])
 
     # ---- 계획 (로봇 안 움직임)
@@ -157,7 +161,7 @@ class Mover:
             if t >= T:
                 break
             g = q_at(s_at(t))
-            robot.write(dict(zip(ARM_JOINTS, map(float, g))))
+            robot.write(dict(zip(ARM_JOINTS, map(float, g + self.bias))))
             now = self._arm(robot.read())
             err = float(np.abs(now - g).max())
             self.max_track = max(self.max_track, err)
@@ -172,14 +176,20 @@ class Mover:
             k += 1
             time.sleep(max(0.0, t0 + k * DT - time.perf_counter()))
         final = P[-1]
-        robot.write(dict(zip(ARM_JOINTS, map(float, final))))
+        robot.write(dict(zip(ARM_JOINTS, map(float, final + self.bias))))
         tol = tol or self.m["tol_transit"]
+        precise = tol <= 2 * self.m["tol_fine"]            # 정밀 정지: 처짐 보정을 갱신
         t1 = time.perf_counter()
+        prev = None
         while True:
             now = self._arm(robot.read())
             err = float(np.abs(now - final).max())
             if err < tol:
                 break
+            if precise and prev is not None and float(np.abs(now - prev).max()) < 0.3:    # 멈췄는데 모자람 -> 더 민다
+                self.bias = np.clip(self.bias + self.bias_gain * (final - now), -self.bias_max, self.bias_max)
+                robot.write(dict(zip(ARM_JOINTS, map(float, final + self.bias))))
+            prev = now
             waited = time.perf_counter() - t1
             if waited > SETTLE_GRACE_S and err > self.settle_abort:
                 self.halt()
@@ -263,11 +273,24 @@ def plan_place(mv: Mover, q0, slot):
     return over, down, up
 
 
-def pick(mv: Mover, plan, hover=False):
+def pick(mv: Mover, plan, hover=False, servo=None):
+    """servo(WristServo)가 있으면: 큐브 위 pre_height 까지만 계획대로 내려가고, 그 뒤는 손목 카메라로 보면서 맞춘다."""
     m = mv.m
     over, down, up = plan
     mv.follow(over, grip=m["gripper_open"])
-    mv.follow(down, tol=m["tol_fine"])
+    if servo is not None:
+        goal = mv.tool(down[-1])
+        pre = (mv.cfg.get("servo") or {}).get("pre_height", 0.05)
+        mv.follow(mv.line(mv.q, (goal[0], goal[1], m["z_grasp"] + pre), step=0.01), tol=m["tol_fine"])
+        z_min = (mv.cfg.get("servo") or {}).get("z_min", 0.012)
+        if not servo.descend(mv, z_min, stop_above=0.01 if hover else 0.0):
+            print("    추종 실패 -> 위 카메라 좌표로 그대로 내려감")
+            mv.follow(mv.line(mv.q, goal, step=0.01), tol=m["tol_fine"])
+        p = mv.tool(mv.q)
+        up = mv.line(mv.q, (p[0], p[1], m["z_carry"]), step=0.01)       # 고친 자리에서 수직으로
+        mv.check(mv.q, up, not hover, "들어올리기(추종 후)")
+    else:
+        mv.follow(down, tol=m["tol_fine"])
     if hover:
         time.sleep(1.5)
         mv.follow(up)
@@ -377,6 +400,7 @@ def main():
     ap.add_argument("--rest", action="store_true", help="휴식 자세로 천천히 내리고 토크 OFF")
     ap.add_argument("--slow", action="store_true", help="속도·가속도 1/3 (첫 테스트용)")
     ap.add_argument("--stop-on-fail", action="store_true", help="집기 실패·건너뛴 큐브가 생기면 바로 마무리")
+    ap.add_argument("--no-servo", action="store_true", help="손목 카메라 추종 끄기 (위 카메라 좌표만 사용)")
     ap.add_argument("--H", default=str(HERE / "H.npy"), help="호모그래피 파일 (기본 H.npy)")
     ap.add_argument("--config", default=str(HERE / "config.yaml"))
     args = ap.parse_args()
@@ -405,6 +429,16 @@ def main():
     mv = Mover(robot, kin, cfg, walls, slow=args.slow)
     print(walls.describe() if walls else "[주의] 벽 정보 없음 -> 벽 충돌 검사 안 함")
     print(f"속도 상한 {mv.vmax:.0f}도/s, 가속 {mv.amax:.0f}도/s^2" + (" (--slow)" if args.slow else ""))
+    servo, wcam = None, None
+    if (cfg.get("servo") or {}).get("enabled") and not args.no_servo:
+        try:
+            from wrist_servo import WristServo
+            wcam = Camera(cfg["camera"].get("wrist_index", "/dev/cam_wrist"), 640, 480)
+            servo = WristServo(cfg, wcam)
+            print(f"[run] 손목 카메라 추종 켜짐 (검출 {servo.det.name})")
+        except Exception as e:  # noqa: BLE001
+            print(f"[run] 손목 카메라 추종 꺼짐: {e}")
+            servo = None
     home = cfg["home_pose"]
     slots = [tuple(s) for s in cfg["place_slots"]]
     n_target = 1 if args.one else 5
@@ -454,7 +488,7 @@ def main():
                     print("--stop-on-fail: 마무리")
                     break
                 continue
-            ok, g = pick(mv, plan, hover=args.hover)
+            ok, g = pick(mv, plan, hover=args.hover, servo=servo)
             if args.hover:
                 done.append(c)
                 print(f"[{time.perf_counter() - t0:5.2f}s] {c}: 위에 멈춤 확인 ({time.perf_counter() - tc:.2f}s)")
@@ -511,6 +545,8 @@ def main():
                 pass
         robot.disconnect()
         cam.release()
+        if wcam is not None:
+            wcam.release()
 
 
 if __name__ == "__main__":

@@ -22,6 +22,11 @@ UNMEASURED_EXTRA_XY = 0.02      # 측정 안 한 추정 벽이면 수평 여유�
 
 
 class Walls:
+    # 손목 카메라 부피: 집게 끝에서 접근축 반대로 back(m) 지점들 둘레에 반지름 radius(m) 고리
+    #   12/09 추종 보정에서 카메라~큐브 거리 약 9cm 로 측정. 어느 쪽에 달렸든 덮도록 사방에 둔다
+    CAM_BACK = (0.06, 0.09, 0.12)
+    CAM_RADIUS = 0.045
+
     def __init__(self, rim_xy, top_z, clear_xy=0.03, clear_z=0.02, measured=False):
         self.rim = np.asarray(rim_xy, float)
         self.top = float(top_z)
@@ -59,6 +64,10 @@ class Walls:
             pts += [a + (b - a) * t for t in np.linspace(0, 1, n + 1)]
         tip, ax = T[:3, 3], T[:3, 2]               # ax: 집게가 향하는 방향
         pts += [tip + ax * 0.01]
+        xa, ya = T[:3, 0], T[:3, 1]                 # 접근축에 수직인 두 방향
+        for back in Walls.CAM_BACK:                 # 손목 카메라와 그리퍼 몸통 둘레
+            c = tip - ax * back
+            pts += [c + Walls.CAM_RADIUS * (np.cos(t) * xa + np.sin(t) * ya) for t in np.linspace(0, 2 * np.pi, 8, endpoint=False)]
         if holding:                                 # 2.5cm 큐브가 집게 사이에 매달림
             pts += [tip + ax * s for s in (0.0125, 0.025)]
         return np.array(pts)
