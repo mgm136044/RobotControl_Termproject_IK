@@ -62,6 +62,8 @@ class Mover:
         self.track_gain = m.get("track_abort_gain", 0.2)
         self.settle_abort = m.get("settle_abort_deg", 10)
         self.max_track = 0.0
+        self.min_cross = None      # 벽 선 3cm 안을 지날 때 집게 끝의 최저 높이 (실제 관절값으로 계산, m)
+        self.cross_lag = 0.0       # 그때의 명령-실제 관절 차이 최대 (도)
         # 처짐 보정: 모터 P 게인이 낮아 중력으로 2~4도 못 미친 채 멈춘다(12/09 실측). 정밀 정지 때 모자란 만큼 명령에 더한다
         self.bias = np.zeros(len(ARM_JOINTS))
         self.bias_gain = m.get("sag_gain", 0.35)
@@ -181,6 +183,10 @@ class Mover:
             now = self._arm(robot.read())
             err = float(np.abs(now - g).max())
             self.max_track = max(self.max_track, err)
+            if self.walls is not None:                     # 벽을 넘는 순간의 실제 높이 기록 (충돌 원인 확인용)
+                tip = kin.fk(kin.motor_to_q(dict(zip(ARM_JOINTS, now))))[:3, 3]
+                if self.walls._dist_xy(tip[None, :])[0] < 0.03 and (self.min_cross is None or tip[2] < self.min_cross):
+                    self.min_cross, self.cross_lag = float(tip[2]), err
             if err > self.track_abort + self.track_gain * v_at(t):
                 bad_since = t if bad_since is None else bad_since
                 if t - bad_since > ABORT_HOLD_S:
@@ -758,6 +764,8 @@ def main():
         total = time.perf_counter() - t0
         mv.goto_motor(home)
         print(f"\n===== 완료 {slot_i}/{n_target}  전체 {total:.2f}s  (최대 추종 오차 {mv.max_track:.1f}도) =====")
+        if mv.min_cross is not None and mv.walls is not None:
+            print(f"벽 위를 지날 때 집게 끝 최저 높이 {mv.min_cross * 1000:.0f}mm (계산값. 벽 윗면 설정 {mv.walls.top * 1000:.0f}mm, 그때 관절 뒤처짐 {mv.cross_lag:.0f}도)")
         log.log(color="TOTAL", attempt=sum(min(t, m['max_retries'] + 1) for t in tries.values()),
                 success=slot_i, elapsed_s=f"{total:.2f}")
         if cfg.get("rest_pose"):
