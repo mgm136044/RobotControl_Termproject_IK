@@ -63,20 +63,21 @@ class Robot:
                 if val is None:
                     continue
                 try:
-                    self.bus.write(reg, m, int(val), normalize=False)
+                    self.bus.write(reg, m, int(val), normalize=False, num_retry=5)
                 except TypeError:
                     self.bus.write(reg, m, int(val))
                 except Exception as e:  # noqa: BLE001
                     print(f"[robot] {reg} 설정 실패({m}): {e}")
 
     def torque(self, on: bool):
-        (self.bus.enable_torque if on else self.bus.disable_torque)()
+        # 가끔 응답 패킷이 한 번 빠진다(12/08, 12/09 실측) -> 재시도
+        (self.bus.enable_torque if on else self.bus.disable_torque)(num_retry=5)
 
     def safe_torque_on(self):
         """목표 위치를 현재 위치로 맞춘 뒤 토크 ON (예전 목표로 튀지 않게)."""
         cur = self.read()
         self.bus.sync_write("Goal_Position", cur)
-        self.bus.enable_torque()
+        self.bus.enable_torque(num_retry=5)
 
     def hold_on_exit(self):
         """종료할 때 토크를 끄지 않음 -> 팔이 그 자리에 고정 (충돌·Ctrl+C 정지 후 떨어지지 않게)."""
