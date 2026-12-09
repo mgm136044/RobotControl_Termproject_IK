@@ -16,8 +16,10 @@ from pathlib import Path
 
 import numpy as np
 
+import site_paths
+
 HERE = Path(__file__).resolve().parent
-RIM_PATH = HERE / "data" / "basket_rim.json"
+RIM_PATH = site_paths.P("data/basket_rim.json")
 UNMEASURED_EXTRA_XY = 0.02      # 측정 안 한 추정 벽이면 수평 여유를 이만큼 더
 
 
@@ -32,6 +34,13 @@ class Walls:
     CUBE_CLEAR_XY = 0.015         # 들고 있는 큐브와 벽 사이 수평 여유
     # 카메라가 달린 방향 (툴 x, y 성분). 12/08 텔레옵: 기울여 잡은 20회 모두 이 방향이 위를 향함 (툴 +x 에서 124도, 흩어짐 11도)
     CAM_DIR = (-0.56, 0.83)
+    # 벌어진 집게(움직이는 턱). geometry.jaw_check 가 켜져 있을 때만 검사 (setup() 이 채움). 12/09 연구실: 벌린 턱이 바구니 벽을 침
+    # URDF: 턱 회전축은 툴 기준 x -2.8cm, 뒤로 7.5cm. 닫히면 턱 끝이 툴 원점, theta 만큼 벌리면 툴 -x 쪽으로 돈다
+    BODY_PTS = None               # (N,3) 툴 좌표의 실제 그리퍼 몸통 겉면 점. geometry.body_model: mesh 면 원통 고리 대신 씀
+    JAW_OPEN_DEG = None           # None = 검사 안 함 (기존 동작)
+    JAW_PIVOT = (-0.028, 0.075)   # (툴 x, 집게 끝에서 뒤로) m
+    JAW_THICK = 0.012             # 턱 바깥면까지 두께
+    JAW_EXTRA_XY = 0.0            # 턱 점에만 더하는 수평 여유 (바구니 벽은 아래로 갈수록 안쪽으로 들어옴)
 
     def __init__(self, rim_xy, top_z, clear_xy=0.03, clear_z=0.02, measured=False):
         self.rim = np.asarray(rim_xy, float)
@@ -45,6 +54,7 @@ class Walls:
     @classmethod
     def from_config(cls, cfg):
         g = cfg.get("geometry", {}) or {}
+        cls.setup(cfg)
         if RIM_PATH.exists():
             d = json.load(open(RIM_PATH))
             w = cls(d["rim_xy"], d["wall_top_z"], g.get("wall_clear_xy", 0.03), g.get("wall_clear_z", 0.02), True)
@@ -55,6 +65,46 @@ class Walls:
         if not rim:
             return None
         return cls(rim, g.get("wall_top_z", 0.09), g.get("wall_clear_xy", 0.03), g.get("wall_clear_z", 0.02), False)
+
+    @classmethod
+    def setup(cls, cfg):
+        """벌어진 집게 검사 설정 (geometry.jaw_check). 벽을 화면에서 새로 찾아 Walls 를 다시 만들어도 유지되도록 클래스에 둔다."""
+        g = cfg.get("geometry", {}) or {}
+        cam = g.get("wrist_cam") or {}                     # 손목 카메라 치수 (없으면 클래스 기본 어림값)
+        cls.CAM_BACK = tuple(cam.get("back", (0.06, 0.09, 0.12)))
+        cls.CAM_SIDE = tuple(cam.get("side", (0.035, 0.06)))
+        cls.CAM_HALF = float(cam.get("half_width", 0.02))
+        if g.get("body_model") == "mesh":
+            # SO-101 공개 3D 모델(TheRobotStudio/SO-ARM100 의 wrist_roll_follower_so101_v1 + sts3215 모터)을 툴 좌표로 옮겨
+            # 집게 끝에서 1cm 간격 단면의 볼록 껍질 점으로 줄인 것. 원통 고리(반지름 2.8cm)는 집게 옆 방향으로 1.5cm 과하게 봄
+            cls.BODY_PTS = np.load(HERE / "urdf" / "gripper_body_tool_pts.npy").astype(float)
+        else:
+            cls.BODY_PTS = None
+        if g.get("jaw_check"):
+            cls.JAW_OPEN_DEG = float(cfg["motion"]["gripper_open"]) * float(g.get("jaw_deg_per_unit", 1.29))
+            cls.JAW_EXTRA_XY = float(g.get("jaw_wall_extra_xy", 0.0))
+        else:
+            cls.JAW_OPEN_DEG, cls.JAW_EXTRA_XY = None, 0.0
+
+    @staticmethod
+    def jaw_points(kin, q, step=0.008):
+        """벌어진 턱의 바깥면을 따라 찍은 점 (회전축 -> 턱 끝). JAW_OPEN_DEG 가 None 이면 빈 배열."""
+        if Walls.JAW_OPEN_DEG is None:
+            return np.zeros((0, 3))
+        T = kin.fk(q)
+        tip, xa, ax = T[:3, 3], T[:3, 0], T[:3, 2]
+        px, pb = Walls.JAW_PIVOT
+        a0 = np.arctan2(-px, pb)                             # 닫혔을 때 회전축->턱 끝 방향 (집게 축에서 +x 쪽으로)
+        L = float(np.hypot(px, pb))
+        a = a0 - np.radians(Walls.JAW_OPEN_DEG)
+        end = np.array([px + L * np.sin(a), pb - L * np.cos(a)])      # (툴 x, 뒤로) 턱 끝
+        out = np.array([-np.cos(a), -np.sin(a)])                       # 턱 바깥쪽 (툴 x, 뒤로)
+        n = max(int(L / step), 2)
+        pts = []
+        for t in np.linspace(0.0, 1.0, n + 1):
+            x, back = np.array([px, pb]) * (1 - t) + end * t + out * Walls.JAW_THICK
+            pts.append(tip + xa * x - ax * back)
+        return np.array(pts)
 
     def describe(self):
         src = "측정값 data/basket_rim.json" if self.measured else "추정값(config) - --teach-basket 으로 측정 권장"
@@ -74,9 +124,13 @@ class Walls:
         tip, ax = T[:3, 3], T[:3, 2]               # ax: 집게가 향하는 방향
         pts += [tip + ax * 0.01]
         xa, ya = T[:3, 0], T[:3, 1]                 # 접근축에 수직인 두 방향
-        for back in Walls.BODY_BACK:                # 그리퍼 몸통 둘레
-            c = tip - ax * back
-            pts += [c + Walls.BODY_RADIUS * (np.cos(t) * xa + np.sin(t) * ya) for t in np.linspace(0, 2 * np.pi, 8, endpoint=False)]
+        if Walls.BODY_PTS is not None:              # 실제 그리퍼 몸통 모양
+            B = Walls.BODY_PTS
+            pts += list(tip + B[:, :1] * xa + B[:, 1:2] * ya + B[:, 2:3] * ax)
+        else:
+            for back in Walls.BODY_BACK:            # 그리퍼 몸통 둘레 (원통으로 어림)
+                c = tip - ax * back
+                pts += [c + Walls.BODY_RADIUS * (np.cos(t) * xa + np.sin(t) * ya) for t in np.linspace(0, 2 * np.pi, 8, endpoint=False)]
         for back in Walls.CAM_BACK:                 # 손목 카메라 (툴 +y 쪽)
             c = tip - ax * back
             side = Walls.CAM_DIR[0] * xa + Walls.CAM_DIR[1] * ya
@@ -100,7 +154,12 @@ class Walls:
 
     def check(self, kin, q, holding=False):
         """충돌 위험이 있으면 dict(xyz, dist) (가장 벽에 가까운 점), 없으면 None."""
-        for P, clear in ((self.arm_points(kin, q), self.clear_xy),) + (((self.cube_points(kin, q), self.CUBE_CLEAR_XY),) if holding else ()):
+        groups = [(self.arm_points(kin, q), self.clear_xy)]
+        if holding:
+            groups.append((self.cube_points(kin, q), self.CUBE_CLEAR_XY))
+        elif self.JAW_OPEN_DEG is not None:                  # 빈손 = 집게를 벌리고 다님
+            groups.append((self.jaw_points(kin, q), self.clear_xy + self.JAW_EXTRA_XY))
+        for P, clear in groups:
             low = P[P[:, 2] < self.top + self.clear_z]
             if not len(low):
                 continue
@@ -128,7 +187,7 @@ if __name__ == "__main__":
     import yaml
 
     from kinematics import SO101Kinematics
-    cfg = yaml.safe_load(open(HERE / "config.yaml"))
+    cfg = yaml.safe_load(open(site_paths.P("config.yaml")))
     kin = SO101Kinematics.from_config(cfg)
     w = Walls.from_config(cfg)
     if w is None:

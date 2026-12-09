@@ -94,8 +94,9 @@ def make_slots(cfg: dict):
 if __name__ == "__main__":
     import yaml
 
+    import site_paths
     from kinematics import SO101Kinematics
-    cfg = yaml.safe_load(open(HERE / "config.yaml"))
+    cfg = yaml.safe_load(open(site_paths.P("config.yaml")))
     kin = SO101Kinematics.from_config(cfg)
     z = cfg["motion"]["z_release"]
     for i, (x, y) in enumerate(make_slots(cfg)):

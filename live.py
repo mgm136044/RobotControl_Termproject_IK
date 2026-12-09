@@ -19,6 +19,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import site_paths
+
 HERE = Path(__file__).resolve().parent
 DIR = Path("/dev/shm/ik_live") if Path("/dev/shm").is_dir() else HERE / "logs" / "live"
 SHAPE = (480, 640, 3)
@@ -79,7 +81,9 @@ class Live:
     def wrist(self, img):
         pass
 
-    def status(self, status=None, cube=None, line=None, result=None, target=None):
+    def status(self, status=None, cube=None, line=None, result=None, target=None, roi=None, floor_roi=None):
+        if roi is not None:
+            self.state["roi"], self.state["floor_roi"] = roi, floor_roi
         if status is not None:
             self.state["status"] = status
         if cube is not None:
@@ -91,6 +95,45 @@ class Live:
         if result:
             self.state["results"] = (self.state["results"] + [result])[-8:]
         self._flush()
+
+
+class Recorder:
+    """실행 영상 저장: 위 카메라 | 손목 카메라 를 나란히, 아래에 경과 시간·단계·결과 자막. run.py 가 시작/종료한다."""
+
+    def __init__(self, cams, fps=15):
+        import threading
+        d = HERE / "logs" / "video"
+        d.mkdir(parents=True, exist_ok=True)
+        self.path = d / f"run_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+        self.cams, self.fps, self.t0, self._run = [c for c in cams if c is not None], fps, None, True
+        self.vw = cv2.VideoWriter(str(self.path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (640 * len(self.cams), 480 + 56))
+        self.th = threading.Thread(target=self._loop, daemon=True)
+        self.th.start()
+
+    def start_clock(self):
+        self.t0 = time.time()
+
+    def _loop(self):
+        nxt = time.time()
+        while self._run:
+            try:
+                tiles = [cv2.resize(c._latest, (640, 480)) if getattr(c, "_latest", None) is not None else np.zeros(SHAPE, np.uint8) for c in self.cams]
+                st = get().state
+                bar = np.full((56, 640 * len(tiles), 3), 25, np.uint8)
+                el = f"{time.time() - self.t0:5.1f}s" if self.t0 else "  --  "
+                _txt(bar, f"{el}  {st.get('status', '')}  [{st.get('cube', '')}]", (8, 22), 0.6, (0, 255, 255), 2)
+                _txt(bar, "  ".join(st.get("results", [])[-6:]), (8, 46), 0.5)
+                self.vw.write(np.vstack([np.hstack(tiles), bar]))
+            except Exception:  # noqa: BLE001
+                pass
+            nxt += 1.0 / self.fps
+            time.sleep(max(0.0, nxt - time.time()))
+
+    def stop(self):
+        self._run = False
+        self.th.join(timeout=1.0)
+        self.vw.release()
+        return self.path
 
 
 LIVE: Live | None = None
@@ -118,7 +161,7 @@ def viewer():
     dev = "GPU " + torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
     det = WristDetector(verbose=False)
     ccfg = load_colors()
-    H = np.load(HERE / "H.npy") if (HERE / "H.npy").exists() else None
+    H = np.load(site_paths.P("H.npy")) if site_paths.P("H.npy").exists() else None
     tgt0 = ((load_servo().get("target") or {}).get(det.name) or {})
     top, wrist = FrameSub("top"), FrameSub("wrist")
     win = "IK live: top | wrist (q quit)"
@@ -139,7 +182,8 @@ def viewer():
         a = np.zeros(SHAPE, np.uint8) if a is None else a.copy()
         if age_a < 2:
             try:
-                px = detect_pixels(a, ccfg)
+                cc = dict(ccfg, roi=st["roi"], floor_roi=st["floor_roi"]) if st.get("roi") else ccfg
+                px = detect_pixels(a, cc)
                 for c, d in px.items():
                     u, v = int(d["u"]), int(d["v"])
                     cv2.circle(a, (u, v), 14, BGR.get(c, (255, 255, 255)), 3 if c == cube else 2)
@@ -148,7 +192,9 @@ def viewer():
                         x, y = cv2.perspectiveTransform(np.float64([[[d["u"], d["v"]]]]), H)[0, 0]
                         lab += f" ({x * 100:.1f},{y * 100:.1f})cm"
                     _txt(a, lab + ("  <- NOW" if c == cube else ""), (u + 16, v + 5), 0.5, BGR.get(c, (255, 255, 255)), 1)
-                cv2.polylines(a, [np.int32(ccfg["roi"])], True, (200, 200, 200), 1)
+                cv2.polylines(a, [np.int32(cc["roi"])], True, (0, 0, 255), 2)
+                if cc.get("floor_roi"):
+                    cv2.polylines(a, [np.int32(cc["floor_roi"])], True, (0, 255, 0), 1)
             except Exception:  # noqa: BLE001
                 pass
         _txt(a, "TOP camera" + ("" if age_a < 2 else "  (no live feed - run.py not running)"), (8, 470), 0.6, (0, 255, 255), 2)

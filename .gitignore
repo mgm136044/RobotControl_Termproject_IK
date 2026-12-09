@@ -24,3 +24,13 @@ photos/
 .DS_Store
 # 실시간 화면용 임시 파일 (live.py)
 logs/live/
+logs/video/
+
+# 이 PC 의 장소 이름 (site_paths.py). PC 마다 다르므로 깃에 올리지 않음
+.site
+
+# 장소별 폴더(sites/<이름>/): 보정값·설정·실행 기록(trials.csv)만 올리고, 보정 때 찍은 사진과 실행 로그는 올리지 않음
+sites/*/data/calib_top/
+sites/*/data/calib_wrist/
+sites/*/logs/*
+!sites/*/logs/trials.csv

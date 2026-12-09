@@ -47,7 +47,21 @@ class Robot:
                 "lerobot >= 0.3 으로 업데이트하세요.") from e
         self.robot = Follower(cfg)
         if configure:
-            self.robot.connect(calibrate=calibrate)    # LeRobot 설정 (잠깐 토크 OFF 후 다시 ON)
+            for k in range(4):                         # 설정 중 통신 오류(no status packet)가 가끔 남 -> 다시 연결 (12/09 두 번 연속 발생)
+                try:
+                    self.robot.connect(calibrate=calibrate)    # LeRobot 설정 (잠깐 토크 OFF 후 다시 ON)
+                    break
+                except ConnectionError as e:
+                    if k == 3:
+                        raise
+                    print(f"[robot] 연결 중 통신 오류 -> 다시 시도 ({k + 1}/3): {str(e)[:80]}")
+                    try:
+                        self.robot.bus.disconnect(disable_torque=False)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    import time as _t
+                    _t.sleep(0.5)
+                    self.robot = Follower(cfg)
         else:
             self.robot.bus.connect()
         self.bus = self.robot.bus

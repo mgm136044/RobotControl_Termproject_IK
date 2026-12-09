@@ -29,6 +29,7 @@ import yaml
 from detect import (COLOR_ORDER, detect, detect_pixels, draw, draw_instances, instances_to_legacy,
                     instances_to_robot, load_colors)
 from detector import Detector
+import site_paths
 from kinematics import ARM_JOINTS, SO101Kinematics
 from walls import Walls
 
@@ -61,6 +62,8 @@ class Mover:
         self.track_gain = m.get("track_abort_gain", 0.2)
         self.settle_abort = m.get("settle_abort_deg", 10)
         self.max_track = 0.0
+        self.min_cross = None      # 벽 선 3cm 안을 지날 때 집게 끝의 최저 높이 (실제 관절값으로 계산, m)
+        self.cross_lag = 0.0       # 그때의 명령-실제 관절 차이 최대 (도)
         # 처짐 보정: 모터 P 게인이 낮아 중력으로 2~4도 못 미친 채 멈춘다(12/09 실측). 정밀 정지 때 모자란 만큼 명령에 더한다
         self.bias = np.zeros(len(ARM_JOINTS))
         self.bias_gain = m.get("sag_gain", 0.35)
@@ -71,7 +74,12 @@ class Mover:
     def wall_normal(self, x, y):
         """벽 가까운 큐브면 그 벽의 안쪽 법선 (집게 방향 선택용). 설정/바구니 구석이 없으면 None."""
         k = self.cfg.get("kinematics", {})
-        floor = (self.cfg.get("geometry") or {}).get("basket_corners_xy") or []
+        g = self.cfg.get("geometry") or {}
+        floor = g.get("basket_corners_xy") or []
+        if k.get("wall_aware_roll") and len(floor) < 3 and self.walls is not None and g.get("wall_roll_from_rim"):
+            rim = np.asarray(self.walls.rim, float)        # 바닥 구석을 안 잰 곳(연구실): 화면에서 찾은 테두리를 안쪽으로 들여서 씀
+            ctr = rim.mean(0)
+            floor = (rim + (ctr - rim) / np.linalg.norm(ctr - rim, axis=1, keepdims=True) * float(g.get("wall_roll_inset", 0.025)) * math.sqrt(2)).tolist()
         if not k.get("wall_aware_roll") or len(floor) < 3:
             return None
         return self.kin.nearest_wall_normal(x, y, floor, k.get("wall_near_m", 0.04))
@@ -108,10 +116,22 @@ class Mover:
             qs.append(seed)
         return qs
 
-    def check(self, q0, qs, holding, what):
+    def check(self, q0, qs, holding, what, transit=False, clear_xy=None):
+        """transit=True (벽을 넘어 다니는 이동): 빠르게 움직이며 처지므로 벽 위 높이·수평 여유를 더 크게 본다.
+        clear_xy: 수평 여유를 이 값으로 (추종의 작은 걸음용, geometry.servo_clear_xy)."""
         if self.walls is None:
             return
-        hit = self.walls.check_path(self.kin, q0, qs, holding)
+        w = self.walls
+        keep = (w.clear_xy, w.clear_z)
+        if clear_xy is not None:
+            w.clear_xy = float(clear_xy)
+        if transit:
+            g = self.cfg.get("geometry") or {}
+            w.clear_xy, w.clear_z = max(w.clear_xy, g.get("transit_clear_xy", 0.02)), max(w.clear_z, g.get("transit_clear_z", 0.025))
+        try:
+            hit = w.check_path(self.kin, q0, qs, holding)
+        finally:
+            w.clear_xy, w.clear_z = keep
         if hit:
             p, d = hit[1]["xyz"], hit[1]["dist"]
             raise ReachError(f"벽 충돌 위험({what}): 팔 점 ({p[0]:.3f},{p[1]:.3f},{p[2]:.3f})이 벽에서 {d * 100:.1f}cm")
@@ -171,6 +191,10 @@ class Mover:
             now = self._arm(robot.read())
             err = float(np.abs(now - g).max())
             self.max_track = max(self.max_track, err)
+            if self.walls is not None:                     # 벽을 넘는 순간의 실제 높이 기록 (충돌 원인 확인용)
+                tip = kin.fk(kin.motor_to_q(dict(zip(ARM_JOINTS, now))))[:3, 3]
+                if self.walls._dist_xy(tip[None, :])[0] < 0.03 and (self.min_cross is None or tip[2] < self.min_cross):
+                    self.min_cross, self.cross_lag = float(tip[2]), err
             if err > self.track_abort + self.track_gain * v_at(t):
                 bad_since = t if bad_since is None else bad_since
                 if t - bad_since > ABORT_HOLD_S:
@@ -187,9 +211,10 @@ class Mover:
         precise = tol <= 2 * self.m["tol_fine"]            # 정밀 정지: 처짐 보정을 갱신
         t1 = time.perf_counter()
         prev = None
-        while True:
+        ref = final if precise else final + self.bias     # 허공 이동은 '보낸 명령'에 도착했는지로 판정한다.
+        while True:                                        #   (처짐 보정값이 상한 6도까지 차 있으면 명령이 목표와 6도 달라, 도착해 놓고도 3초를 다 기다렸음. 12/09 연구실)
             now = self._arm(robot.read())
-            err = float(np.abs(now - final).max())
+            err = float(np.abs(now - ref).max())
             if err < tol:
                 break
             if precise and prev is not None and float(np.abs(now - prev).max()) < 0.3:    # 멈췄는데 모자람 -> 더 민다
@@ -219,7 +244,7 @@ class TrialLog:
     FIELDS = ["run_id", "time", "color", "x", "y", "yaw", "attempt", "success", "elapsed_s", "note"]
 
     def __init__(self, path):
-        self.path = HERE / path
+        self.path = site_paths.P(path) if path in site_paths.SITE_FILES else HERE / path   # 실행 기록도 장소별
         self.path.parent.mkdir(parents=True, exist_ok=True)
         new = not self.path.exists()
         self.f = open(self.path, "a", newline="")
@@ -261,6 +286,36 @@ def shoot(cam, H, ccfg, cfg, tag, img=None, det: Detector | None = None):
     return dets
 
 
+def find_basket(img, H, cfg, ccfg, walls):
+    """위 카메라 화면에서 바구니 테두리를 찾아 (벽, 인식 영역)을 갱신. 못 찾으면 받은 것을 그대로 돌려줌."""
+    g = cfg.get("geometry") or {}
+    if not g.get("rim_from_camera"):
+        return walls, ccfg
+    try:
+        import basket_vision as bv
+        bv.WHITE_DESK = bool(g.get("rim_white_desk"))
+        r = bv.detect_rim(img, H, tuple(g.get("basket_size", (0.435, 0.29))), inset=0.0, mag=g.get("rim_mag"))
+        if r is None:
+            print("[주의] 화면에서 바구니 테두리를 못 찾음 -> 저장된 벽 위치 사용")
+            return walls, ccfg
+        w = Walls(r["rim_xy"], g.get("rim_top_z", 0.093), g.get("wall_clear_xy", 0.01), g.get("wall_clear_z", 0.0), True)
+        rim = np.float64(r["rim_xy"])
+        nad = np.float64(r["nadir"])
+        top_px = cv2.perspectiveTransform((nad + (rim - nad) * r["mag"]).reshape(-1, 1, 2), np.linalg.inv(H)).reshape(-1, 2)
+        ccfg = dict(ccfg, roi=top_px.round().astype(int).tolist(), floor_roi=bv.floor_roi_px(rim, H, taper=0.012))
+        print("바구니 테두리(화면에서 찾음): " + " ".join(f"({p[0]:.3f},{p[1]:.3f})" for p in rim) +
+              f"  배율 {r['mag']:.3f}{'' if r['mag_measured'] else '(저장값)'}")
+        try:
+            import live
+            live.get().status(line="basket rim found", roi=ccfg["roi"], floor_roi=ccfg["floor_roi"])
+        except Exception:  # noqa: BLE001
+            pass
+        return w, ccfg
+    except Exception as e:  # noqa: BLE001
+        print(f"[주의] 바구니 테두리 찾기 실패({e}) -> 저장된 벽 위치 사용")
+        return walls, ccfg
+
+
 def camera_up_turns(mv: Mover, q0, x, y, z, yaw, others=()):
     """손목 90도 회전 후보(큐브는 90도 대칭)를 '손목 카메라가 위를 향하는 순'으로 정렬.
     카메라가 달린 쪽(Walls.CAM_DIR)이 위로 가면 벽·바닥에서 가장 멀고, 12/08 텔레옵도 항상 그렇게 잡았다
@@ -271,12 +326,20 @@ def camera_up_turns(mv: Mover, q0, x, y, z, yaw, others=()):
     except ReachError:
         return [0, 1, -1, 2, -2]
     cand = []
+    g = mv.cfg.get("geometry") or {}
+    away_n = None                                      # 벽 가까운 큐브: 손목 카메라가 벽 반대쪽(바구니 안쪽)을 향하는 방향을 먼저 (geometry.cam_away_from_wall)
+    if g.get("cam_away_from_wall") and mv.walls is not None:
+        rim = np.asarray(mv.walls.rim, float)
+        away_n = mv.kin.nearest_wall_normal(x, y, rim, g.get("cam_away_near_m", 0.08))
     for k in (0, 1, -1, 2, -2):
         qk = q.copy()
         qk[4] += k * math.pi / 2
         if mv.kin.lower[4] <= qk[4] <= mv.kin.upper[4]:
             T = mv.kin.fk(qk)
             up = float(Walls.CAM_DIR[0] * T[2, 0] + Walls.CAM_DIR[1] * T[2, 1])   # 카메라 쪽의 위쪽 성분: 1 = 정확히 위
+            if away_n is not None:                     # 카메라 쪽 수평 방향이 벽 안쪽 법선과 같은 쪽일수록 좋음 (1 = 벽 반대쪽)
+                side = Walls.CAM_DIR[0] * T[:2, 0] + Walls.CAM_DIR[1] * T[:2, 1]
+                up = float(side @ away_n) / max(float(np.linalg.norm(side)), 1e-6) + 0.5 * up
             jaw = T[:2, 0] / max(np.linalg.norm(T[:2, 0]), 1e-6)                  # 집게가 벌어지는 방향 (수평 성분)
             blocked = 0
             for ox, oy in others:                          # 집게 양쪽 자리에 옆 큐브가 있으면 밀게 됨
@@ -315,7 +378,7 @@ def lift_path(mv: Mover, q, holding, what="들어올리기"):
     first = None
     for target in ((p[0], p[1], zc), (p[0], p[1], zc - 0.025), (p[0] * 0.9, p[1] * 0.9, zc), (p[0] * 0.8, p[1] * 0.8, zc), (p[0], p[1], zc - 0.045)):
         try:
-            path = mv.line(q, target, step=0.01)
+            path = mv.line(q, target, step=0.02)
             mv.check(q, path, holding, what)
             return path
         except ReachError as e:
@@ -324,18 +387,35 @@ def lift_path(mv: Mover, q, holding, what="들어올리기"):
 
 
 def plan_pick(mv: Mover, q0, x, y, yaw, hover=False, others=()):
+    """지금 자리에서 바로 큐브 위로. 낮은 곳(놓은 직후)에서 출발해 벽에 걸리면, 먼저 나르는 높이로 올라간 뒤 간다."""
+    try:
+        return _plan_pick(mv, q0, x, y, yaw, hover, others)
+    except ReachError as e:
+        if mv.tool(q0)[2] > mv.m["z_carry"] - 0.02:
+            raise
+        try:
+            pre = lift_path(mv, q0, False, "놓은 뒤 올라가기")
+        except ReachError:
+            raise e from None
+        over, down, up = _plan_pick(mv, pre[-1], x, y, yaw, hover, others)
+        return list(pre) + list(over), down, up
+
+
+def _plan_pick(mv: Mover, q0, x, y, yaw, hover=False, others=()):
     """큐브 위(나르는 높이) -> 수직 하강 -> 수직 상승. 벽 검사까지 통과해야 반환 (실패 시 ReachError)."""
     m = mv.m
     zg = m["z_grasp"] + (0.01 if hover else 0.0)
     first = None
     flat = flat_roll(mv, q0, x, y, zg, yaw)
     options = ([("flat", flat)] if flat is not None else []) + [("turn", t) for t in camera_up_turns(mv, q0, x, y, zg, yaw, others)]
+    k = getattr(mv, "turn_skip", 0) % len(options)       # 같은 큐브를 추종에서 포기한 뒤 다시 집을 때: 손목을 다른 방향부터 시도 (task.retry_turn)
+    options = options[k:] + options[:k]
     for kind, val, zo in [(k, v, z) for z in (m["z_carry"], m["z_carry"] - 0.025, m["z_carry"] - 0.045) for k, v in options]:
         try:                                               # 먼 큐브는 나르는 높이까지 팔이 안 닿음 -> 조금 낮게 접근
-            over = mv.line(q0, (x, y, zo), yaw_end=yaw, step=0.02, wall_normal=mv.wall_normal(x, y),
+            over = mv.line(q0, (x, y, zo), yaw_end=yaw, step=0.04, wall_normal=mv.wall_normal(x, y),
                            roll_turn=val if kind == "turn" else 0, roll_abs=val if kind == "flat" else None)
-            down = mv.line(over[-1], (x, y, zg), step=0.01)
-            mv.check(q0, over, False, "큐브 위로")
+            down = mv.line(over[-1], (x, y, zg), step=0.02)
+            mv.check(q0, over, False, "큐브 위로", transit=True)
             mv.check(over[-1], down, False, "내려가기")
             up = lift_path(mv, down[-1], not hover)
             return over, down, up
@@ -347,10 +427,10 @@ def plan_pick(mv: Mover, q0, x, y, yaw, hover=False, others=()):
 def plan_place(mv: Mover, q0, slot):
     m = mv.m
     x, y = slot
-    over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=mv.cfg.get("place_yaw"), step=0.02)
-    down = mv.line(over[-1], (x, y, m["z_release"]), step=0.01)
-    up = mv.line(down[-1], (x, y, m["z_carry"]), step=0.01)
-    mv.check(q0, over, True, "A4 로 나르기")
+    over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=mv.cfg.get("place_yaw"), step=0.04)
+    down = mv.line(over[-1], (x, y, m["z_release"]), step=0.02)
+    up = mv.line(down[-1], (x, y, m["z_carry"]), step=0.02)     # 놓은 뒤 항상 나르는 높이까지 (낮게 돌아가다 벽에 부딪힘, 12/09)
+    mv.check(q0, over, True, "A4 로 나르기", transit=True)
     mv.check(over[-1], down, True, "놓으러 내려가기")
     mv.check(down[-1], up, False, "놓은 뒤 올라가기")
     return over, down, up
@@ -378,8 +458,11 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
             mv.check(mv.q, path, False, "추종 시작 위치")
         except ReachError:
             path = mv.line(mv.q, (goal[0], goal[1], m["z_grasp"] + pre), step=0.01)
-        mv.follow(path, tol=sc.get("step_tol_deg", 2.5), timeout=0.4)
+        mv.follow(path, tol=sc.get("step_tol_deg", 2.5), timeout=1.0)      # 팔이 멈춘 뒤에 첫 화면을 봄
         found = servo.descend(mv, z_min, color=color)
+        st = getattr(servo, "tm", None)
+        if st and st["n"]:
+            print(f"    추종 {st['n']}걸음: 보기 {st['see']:.2f} | 계산 {st['plan']:.2f} | 이동 {st['move']:.2f} s")
         if found:
             log_offset(goal[0], goal[1], goal, mv.kin.fk_motor(mv.robot.read())[:3, 3], color)
         if not found:
@@ -406,6 +489,25 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
         time.sleep(1.5)
         mv.follow(up)
         return True, 0.0
+    sc_ = mv.cfg.get("servo") or {}
+    if servo is not None and color and sc_.get("align_squeeze"):
+        # 큐브가 집게에 대해 많이 돌아가 있으면 모서리를 물어 놓친다 (12/09 연구실: 놓친 6회 중 5회). 살짝 조였다 풀면 큐브가 집게에 맞춰 돈다.
+        try:
+            from wrist_servo import cube_angle
+            a0 = cube_angle(servo.cam.read(), color)
+            if a0 is not None and abs(a0) > sc_.get("align_angle_deg", 15.0):
+                mv.robot.gripper(sc_.get("align_grip", 12.5), wait=sc_.get("align_wait", 0.30))
+                mv.robot.gripper(m["gripper_open"], wait=0.20)
+                again = servo.descend(mv, sc_.get("z_min", 0.012), color=color, max_iter=6, verbose=False)
+                a1 = cube_angle(servo.cam.read(), color)
+                print(f"    큐브가 집게에 {a0:+.0f}도 돌아가 있음 -> 살짝 조였다 풀어 맞춤 -> " +
+                      ("화면에서 놓침" if a1 is None else f"{a1:+.0f}도") + ("" if again else " (다시 맞추기 실패)"))
+                if not again:
+                    mv.follow(lift_path(mv, mv.q, False))
+                    return False, -1.0
+                up = lift_path(mv, mv.q, True, "들어올리기(맞춘 뒤)")
+        except ReachError as e:
+            print(f"    맞춘 뒤 올라갈 길 계산 실패 -> 처음 계획대로: {e}")
     tm["맞추기"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     shots = []
@@ -439,9 +541,26 @@ def place(mv: Mover, slot):
     try:
         over, down, up = plan_place(mv, mv.q, slot)    # 실제 위치에서 다시 계획
     except ReachError as e:
-        raise Abort(f"큐브를 든 채 놓기 경로가 막힘: {e}") from e
+        # 먼 큐브는 낮게 들려 있어 A4 로 바로 가면 벽에 걸림 -> 바구니 안쪽 위(나르는 높이)를 거쳐서 감
+        plan, via = None, None
+        w = mv.walls
+        ctr = np.mean(w.rim, axis=0) if w is not None else np.array([0.25, 0.25])
+        p = mv.tool(mv.q)
+        for f in (0.5, 0.75, 0.3):
+            wp = (p[0] + (ctr[0] - p[0]) * f, p[1] + (ctr[1] - p[1]) * f, m["z_carry"])
+            try:
+                via = mv.line(mv.q, wp, step=0.02)
+                mv.check(mv.q, via, True, "바구니 안쪽으로 올라가기")
+                plan = plan_place(mv, via[-1], slot)
+                break
+            except ReachError:
+                plan = None
+        if plan is None:
+            raise Abort(f"큐브를 든 채 놓기 경로가 막힘: {e}") from e
+        mv.follow(via)
+        over, down, up = plan
     mv.follow(over)
-    mv.follow(down, tol=m["tol_fine"], timeout=1.0)      # 종이에 거의 닿을 때까지 정확히 내린 뒤 놓음 (높이서 놓으면 튕겨 나감)
+    mv.follow(down, tol=m.get("tol_release", 3.0), timeout=0.5)      # 종이 가까이 내린 뒤 놓음 (높이서 놓으면 튕겨 나감)
     mv.robot.gripper(m["gripper_open"], wait=m["gripper_open_wait"])
     mv.follow(up)
 
@@ -464,6 +583,7 @@ def plan_only(cfg, kin, walls, H, ccfg, image, hover, det=None):
         cam = Camera(cfg["camera"]["index"], cfg["camera"]["width"], cfg["camera"]["height"])
         img = cam.read()
         cam.release()
+    walls, ccfg = find_basket(img, H, cfg, ccfg, walls)
     dets, _ = find_cubes(img, H, ccfg, det)
     mv = Mover(None, kin, cfg, walls)
     m = cfg["motion"]
@@ -530,8 +650,8 @@ def main():
     ap.add_argument("--slow", action="store_true", help="속도·가속도 1/3 (첫 테스트용)")
     ap.add_argument("--stop-on-fail", action="store_true", help="집기 실패·건너뛴 큐브가 생기면 바로 마무리")
     ap.add_argument("--no-servo", action="store_true", help="손목 카메라 추종 끄기 (위 카메라 좌표만 사용)")
-    ap.add_argument("--H", default=str(HERE / "H.npy"), help="호모그래피 파일 (기본 H.npy)")
-    ap.add_argument("--config", default=str(HERE / "config.yaml"))
+    ap.add_argument("--H", default=str(site_paths.P("H.npy")), help="호모그래피 파일 (기본: 지금 장소의 H.npy)")
+    ap.add_argument("--config", default=str(site_paths.P("config.yaml")))
     args = ap.parse_args()
 
     cfg = yaml.safe_load(open(args.config))
@@ -556,6 +676,7 @@ def main():
     log = TrialLog(cfg["logging"]["trials_csv"])
     robot.set_motion_params(acceleration=m.get("acceleration"), velocity=m.get("velocity"))
     robot.torque(True)
+    walls, ccfg = find_basket(cam.read(), H, cfg, ccfg, walls)      # 팔이 휴식 자세일 때(바구니를 가리지 않음) 테두리 찾기
     mv = Mover(robot, kin, cfg, walls, slow=args.slow)
     print(walls.describe() if walls else "[주의] 벽 정보 없음 -> 벽 충돌 검사 안 함")
     print(f"속도 상한 {mv.vmax:.0f}도/s, 가속 {mv.amax:.0f}도/s^2" + (" (--slow)" if args.slow else ""))
@@ -574,21 +695,34 @@ def main():
     slots = [tuple(s) for s in cfg["place_slots"]]
     n_target = 1 if args.one else 5
     finished = aborted = False
+    rec = None
+    if cfg["logging"].get("record_video"):
+        try:
+            import live
+            rec = live.Recorder([cam, wcam])
+        except Exception as e:  # noqa: BLE001
+            print(f"[run] 영상 저장 안 함: {e}")
 
     try:
         mv.goto_motor(home, check=False)       # 휴식 자세 <-> home 은 가르쳐 둔 안전한 이동 (휴식 자세가 바구니 모서리 바로 옆)
         input(">>> Enter 를 누르면 시작 (타이머 시작, Ctrl+C = 그 자리 정지)")
         t0 = time.perf_counter()
+        if rec is not None:
+            rec.start_clock()
         dets = shoot(cam, H, ccfg, cfg, f"{log.run_id}_0", det=det)
         if args.one:
             dets = {k: v for k, v in dets.items() if k == args.one}
         print(f"[{time.perf_counter() - t0:5.2f}s] 검출: " +
               ", ".join(f"{c}({v[0]:.3f},{v[1]:.3f},{v[2]:.0f}d)" for c, v in dets.items()))
         done, tries, slot_i, shots = [], {c: 0 for c in COLOR_ORDER}, 0, 1
+        servo_fail = {}
         cur_xy = (0.2, 0.0)
-        while len(done) < n_target and slot_i < len(slots):
+        while slot_i < min(n_target, len(slots)):
             todo = {c: v for c, v in dets.items() if c not in done and tries[c] <= m["max_retries"]}
             if not todo:
+                if args.hover and done:                     # 멈춰 보기는 한 바퀴만 (재촬영하면 큐브가 그대로 있어 끝없이 반복됨)
+                    print("멈춰 보기 한 바퀴 끝")
+                    break
                 if shots > 4:
                     print("더 이상 찾을 큐브 없음")
                     break
@@ -597,6 +731,9 @@ def main():
                 shots += 1
                 if args.one:
                     dets = {k: v for k, v in dets.items() if k == args.one}
+                for c_ in [c_ for c_ in done if c_ in dets]:  # 옮겼다고 기록했는데 바구니에 아직 있음 (다른 색을 집었던 것) -> 다시 대상
+                    done.remove(c_)
+                    tries[c_] = 0
                 if not {c for c in dets if c not in done and tries[c] <= m["max_retries"]}:
                     print("재촬영해도 남은 큐브 없음")
                     break
@@ -609,7 +746,9 @@ def main():
             try:
                 others = [(v[0], v[1]) for k, v in dets.items() if k != c and k not in done]
                 t_plan = time.perf_counter()
+                mv.turn_skip = servo_fail.get(c, 0) if (cfg.get("task") or {}).get("retry_turn") else 0
                 plan = plan_pick(mv, mv.q, x, y, yaw, hover=args.hover, others=others)
+                mv.turn_skip = 0
                 t_plan = time.perf_counter() - t_plan
                 if not args.hover:
                     plan_place(mv, plan[2][-1], slots[slot_i])     # 놓기까지 미리 확인
@@ -630,6 +769,8 @@ def main():
             import live
             live.get().status(status="going to cube", cube=c, line=f"--- {c} at ({x:.3f},{y:.3f}) try {tries[c]}")
             ok, g = pick(mv, plan, hover=args.hover, servo=servo, color=c)
+            if not ok and g < 0:                           # 닫아 보지도 못함 (추종 포기: 벽에 막힘 등) -> 다음 시도는 손목 방향을 바꿔서
+                servo_fail[c] = servo_fail.get(c, 0) + 1
             live.get().status(status="grasped -> placing" if ok else "grasp failed", result=None if ok else f"{c}: FAIL (grip {g:.1f})")
             if args.hover:
                 done.append(c)
@@ -656,15 +797,20 @@ def main():
                 mv.goto_motor(home)                         # 팔 치우고 재촬영
                 dets = shoot(cam, H, ccfg, cfg, f"{log.run_id}_{shots}", det=det)
                 shots += 1
+                for c_ in [c_ for c_ in done if c_ in dets]:
+                    done.remove(c_)
+                    tries[c_] = 0
             elif m.get("reshoot_after_place") and len(done) < n_target:
                 new = shoot(cam, H, ccfg, cfg, f"{log.run_id}_{shots}", det=det)
                 shots += 1
                 dets.update({k: v for k, v in new.items() if k not in done})
         total = time.perf_counter() - t0
         mv.goto_motor(home)
-        print(f"\n===== 완료 {len(done)}/{n_target}  전체 {total:.2f}s  (최대 추종 오차 {mv.max_track:.1f}도) =====")
+        print(f"\n===== 완료 {slot_i}/{n_target}  전체 {total:.2f}s  (최대 추종 오차 {mv.max_track:.1f}도) =====")
+        if mv.min_cross is not None and mv.walls is not None:
+            print(f"벽 위를 지날 때 집게 끝 최저 높이 {mv.min_cross * 1000:.0f}mm (계산값. 벽 윗면 설정 {mv.walls.top * 1000:.0f}mm, 그때 관절 뒤처짐 {mv.cross_lag:.0f}도)")
         log.log(color="TOTAL", attempt=sum(min(t, m['max_retries'] + 1) for t in tries.values()),
-                success=len(done), elapsed_s=f"{total:.2f}")
+                success=slot_i, elapsed_s=f"{total:.2f}")
         if cfg.get("rest_pose"):
             mv.goto_motor(cfg["rest_pose"], check=False)    # 접힌 휴식 자세로 내린 뒤 토크 OFF
         finished = True
@@ -689,6 +835,8 @@ def main():
             except (EOFError, KeyboardInterrupt):
                 pass
         robot.disconnect()
+        if rec is not None:
+            print(f"영상: {rec.stop()}")
         cam.release()
         if wcam is not None:
             wcam.release()

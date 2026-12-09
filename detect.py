@@ -26,18 +26,22 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import site_paths
+
 HERE = Path(__file__).resolve().parent
 COLOR_ORDER = ["red", "orange", "yellow", "green", "blue"]
 DRAW_BGR = {"red": (0, 0, 255), "orange": (0, 140, 255), "yellow": (0, 230, 255),
             "green": (0, 200, 0), "blue": (255, 80, 0)}
 
 
-def load_colors(path=HERE / "colors.json") -> dict:
+def load_colors(path=None) -> dict:
+    path = path or site_paths.P("colors.json")
     with open(path) as f:
         return json.load(f)
 
 
-def save_colors(cfg: dict, path=HERE / "colors.json"):
+def save_colors(cfg: dict, path=None):
+    path = path or site_paths.P("colors.json")
     with open(path, "w") as f:
         json.dump(cfg, f, indent=2)
 
@@ -281,7 +285,7 @@ if __name__ == "__main__":
         sys.exit(1)
     ccfg = load_colors()
     img = cv2.imread(sys.argv[1])
-    Hp = HERE / "H.npy"
+    Hp = site_paths.P("H.npy")
     if "--instances" in sys.argv:
         ins = detect_instances_px(img, ccfg)
         if Hp.exists():

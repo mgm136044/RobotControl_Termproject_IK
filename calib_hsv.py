@@ -23,11 +23,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import site_paths
 from detect import COLOR_ORDER, DRAW_BGR, color_mask, detect_pixels, draw, load_colors, roi_mask, save_colors
 
 HERE = Path(__file__).resolve().parent
-COLORS_PATH = HERE / "colors.json"
-IMG_DIR = HERE / "data" / "hsv_imgs"
+COLORS_PATH = site_paths.P("colors.json")
+IMG_DIR = site_paths.D("data/hsv_imgs")
 
 DEFAULT = {
     "colors": {

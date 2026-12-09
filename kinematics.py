@@ -126,6 +126,14 @@ class SO101Kinematics:
         # 툴 프레임 기준 추가 오프셋 (손가락 끝 위치 미세조정, m)
         self.tool_offset = np.asarray(tool_offset, dtype=float)
         self._roll_sign = None
+        # 빠른 FK 용: 회전 관절마다 '그 관절 앞의 고정 변환을 모두 곱한 것'을 미리 계산 (경로 계획 시간의 대부분이 FK 였음, 12/09)
+        self._segs, A = [], np.eye(4)
+        for j in self.chain:
+            A = A @ j.T_origin
+            if j.type == "revolute":
+                self._segs.append((A, np.array(j.axis, float), bool(np.allclose(j.axis, [0.0, 0.0, 1.0]))))
+                A = np.eye(4)
+        self._tail = None if np.allclose(A, np.eye(4)) else A
 
     @classmethod
     def from_config(cls, cfg):
@@ -148,16 +156,28 @@ class SO101Kinematics:
 
     # ---- FK
     def fk(self, q) -> np.ndarray:
-        T = np.eye(4)
-        i = 0
-        for j in self.chain:
-            T = T @ j.T_origin
-            if j.type == "revolute":
-                T = T @ make_T(axis_angle_R(j.axis, q[i]), np.zeros(3))
-                i += 1
+        return self._fk(q)[0]
+
+    def _fk(self, q, frames=0):
+        """툴 T. frames=n 이면 앞쪽 n 개 관절의 (회전축 방향, 원점) 도 함께 (자코비안용)."""
+        T, Z, P = None, [], []
+        for i, (A, axis, is_z) in enumerate(self._segs):
+            T = A.copy() if T is None else T @ A
+            if i < frames:
+                Z.append(T[:3, 2].copy() if is_z else T[:3, :3] @ axis)
+                P.append(T[:3, 3].copy())
+            if is_z:                                         # z 축 회전: 앞의 두 열만 섞임
+                c, s = math.cos(q[i]), math.sin(q[i])
+                c0 = T[:, 0] * c + T[:, 1] * s
+                T[:, 1] = T[:, 1] * c - T[:, 0] * s
+                T[:, 0] = c0
+            else:
+                T = T @ make_T(axis_angle_R(axis, q[i]), np.zeros(3))
+        if self._tail is not None:
+            T = T @ self._tail
         if np.any(self.tool_offset):
             T = T @ make_T(np.eye(3), self.tool_offset)
-        return T
+        return T, Z, P
 
     def fk_frames(self, q):
         """관절마다의 원점 위치 [(관절 이름, xyz)] 와 툴 T (충돌 검사용)."""
@@ -189,25 +209,29 @@ class SO101Kinematics:
         q = seed.copy()
         q[4] = roll
         lam = 1e-3
-        h = 1e-6
 
-        def resid(qq):
-            T = self.fk(qq)
+        def resid_T(T):
             return np.concatenate([T[:3, 3] - p_t, w_axis * (T[:3, 2] - a_t)])
 
-        r = resid(q)
+        def jac(qq):
+            """해석적 자코비안 (예전에는 관절마다 FK 를 다시 불러 차분으로 구함 -> FK 호출이 5배)."""
+            T, Z, P = self._fk(qq, frames=4)
+            Z, D = np.array(Z), T[:3, 3] - np.array(P)
+            a = T[:3, 2]
+            J = np.empty((6, 4))
+            J[0], J[1], J[2] = Z[:, 1] * D[:, 2] - Z[:, 2] * D[:, 1], Z[:, 2] * D[:, 0] - Z[:, 0] * D[:, 2], Z[:, 0] * D[:, 1] - Z[:, 1] * D[:, 0]
+            J[3], J[4], J[5] = Z[:, 1] * a[2] - Z[:, 2] * a[1], Z[:, 2] * a[0] - Z[:, 0] * a[2], Z[:, 0] * a[1] - Z[:, 1] * a[0]
+            J[3:] *= w_axis
+            return J, resid_T(T)
+
+        J, r = jac(q)
         for _ in range(iters):
-            J = np.zeros((6, 4))
-            for k in range(4):
-                dq = q.copy()
-                dq[k] += h
-                J[:, k] = (resid(dq) - r) / h
             step = np.linalg.solve(J.T @ J + lam * np.eye(4), -J.T @ r)
             q_new = q.copy()
             q_new[:4] = np.clip(q[:4] + step, self.lower[:4], self.upper[:4])
-            r_new = resid(q_new)
+            J_new, r_new = jac(q_new)
             if r_new @ r_new < r @ r:
-                q, r = q_new, r_new
+                q, r, J = q_new, r_new, J_new
                 lam = max(lam * 0.3, 1e-7)
                 if np.linalg.norm(step) < 1e-7:
                     break
@@ -330,7 +354,9 @@ class SO101Kinematics:
 
 
 # ---------------------------------------------------------------- CLI
-def load_config(path=HERE / "config.yaml"):
+def load_config(path=None):
+    import site_paths
+    path = path or site_paths.P("config.yaml")
     import yaml
     with open(path) as f:
         return yaml.safe_load(f)
@@ -342,7 +368,8 @@ def _fmt(motor):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default=str(HERE / "config.yaml"))
+    import site_paths
+    ap.add_argument("--config", default=str(site_paths.P("config.yaml")))
     ap.add_argument("--fk", nargs=5, type=float, metavar="DEG")
     ap.add_argument("--ik", nargs=4, type=float, metavar=("X", "Y", "Z", "YAW"))
     ap.add_argument("--reach", action="store_true")

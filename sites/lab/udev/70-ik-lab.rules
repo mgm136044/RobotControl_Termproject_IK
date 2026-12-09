@@ -1,0 +1,7 @@
+# 연구실 PC: SO-101 모터 보드와 카메라 2대 (2026-12-09 연결 기준)
+# 설치: sudo cp sites/lab/udev/70-ik-lab.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger
+# 모터 보드 (QinHeng 1a86:55d3): 로그인한 사용자가 바로 쓸 수 있게 (dialout 그룹 없이도)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", TAG+="uaccess"
+# 카메라: 두 대의 모델·시리얼이 같아서 USB 포트 위치로 구분한다. 케이블을 다른 포트에 꽂으면 이름이 바뀌거나 사라진다
+SUBSYSTEM=="video4linux", KERNELS=="1-14:1.0", ATTR{index}=="0", SYMLINK+="cam_top"
+SUBSYSTEM=="video4linux", KERNELS=="1-9:1.0", ATTR{index}=="0", SYMLINK+="cam_wrist"

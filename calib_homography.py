@@ -29,15 +29,16 @@ import cv2
 import numpy as np
 import yaml
 
+import site_paths
 from detect import COLOR_ORDER, DRAW_BGR, detect_pixels, draw, load_colors
 from kinematics import ARM_JOINTS, SO101Kinematics
 
 HERE = Path(__file__).resolve().parent
-PTS_PATH = HERE / "data" / "calib_points.json"
+PTS_PATH = site_paths.P("data/calib_points.json")
 
 
 def load_cfg():
-    with open(HERE / "config.yaml") as f:
+    with open(site_paths.P("config.yaml")) as f:
         return yaml.safe_load(f)
 
 
@@ -58,7 +59,7 @@ def teach(cfg):
             line = ("motor: {" + ", ".join(f"{k}: {m[k]:.1f}" for k in ARM_JOINTS + ['gripper']) + "}"
                     f"\n  FK xyz = [{p[0]:.4f}, {p[1]:.4f}, {p[2]:.4f}]  접근방향 z성분 {T[2, 2]:+.2f}")
             print(line)
-            with open(HERE / "logs" / "teach.txt", "a") as f:
+            with open(site_paths.P("logs/teach.txt"), "a") as f:
                 f.write(time.strftime("%H:%M:%S ") + line + "\n")
     finally:
         robot.disconnect()
@@ -92,7 +93,7 @@ def teach_basket(cfg):
     finally:
         robot.disconnect()
     top = float(np.mean([p[2] for p in pts]))
-    out = HERE / "data" / "basket_rim.json"
+    out = site_paths.P("data/basket_rim.json")
     out.parent.mkdir(exist_ok=True)
     json.dump({"rim_xy": [p[:2] for p in pts], "wall_top_z": top, "points_xyz": pts, "closed": closed,
                "measured": time.strftime("%Y-%m-%d %H:%M")}, open(out, "w"), indent=1)
@@ -112,11 +113,16 @@ def calibrate(cfg, append):
     from camera import Camera
     from robot_io import Robot
     kin = SO101Kinematics.from_config(cfg)
-    ccfg = load_colors() if (HERE / "colors.json").exists() else None
+    ccfg = load_colors() if site_paths.P("colors.json").exists() else None
     cam = Camera(cfg["camera"]["index"], cfg["camera"]["width"], cfg["camera"]["height"],
                  exposure=cfg["camera"].get("exposure"))
     robot = Robot(cfg["robot"]["port"], cfg["robot"]["id"])
     robot.torque(False)
+    wcam = None                  # 손목 카메라가 있으면 '집는 자세' 순간의 손목 화면도 저장 (추종 목표를 맞추는 자료)
+    try:
+        wcam = Camera(cfg["camera"].get("wrist_index", "/dev/cam_wrist"), 640, 480)
+    except Exception as e:  # noqa: BLE001
+        print(f"[calib] 손목 카메라 없음 -> 손목 화면은 저장하지 않음 ({e})")
 
     points = json.load(open(PTS_PATH)) if append and PTS_PATH.exists() else []
     pending = []                 # [(label, (u,v))]  촬영 후 아직 관절 기록 안 된 점
@@ -174,6 +180,14 @@ def calibrate(cfg, append):
                 print(f"기록 {len(points)}: {lab} uv=({uv[0]:.0f},{uv[1]:.0f}) "
                       f"xyz=({T[0, 3]:.4f},{T[1, 3]:.4f},{T[2, 3]:.4f})"
                       + ("  [주의] 그리퍼가 수직이 아님" if T[2, 2] > -0.9 else ""))
+                if wcam is not None:
+                    try:
+                        wp = site_paths.D("data/calib_wrist") / f"{time.strftime('%m%d_%H%M%S')}_{lab}.png"
+                        wp.parent.mkdir(parents=True, exist_ok=True)
+                        cv2.imwrite(str(wp), wcam.read())
+                        points[-1]["wrist_img"] = wp.name
+                    except Exception as e:  # noqa: BLE001
+                        print(f"  손목 화면 저장 실패(무시): {e}")
                 PTS_PATH.parent.mkdir(parents=True, exist_ok=True)
                 json.dump(points, open(PTS_PATH, "w"), indent=1)
                 if not pending:
@@ -190,7 +204,7 @@ def calibrate(cfg, append):
                     print("점이 4개 이상 필요")
                     continue
                 H, err = compute_H(points)
-                np.save(HERE / "H.npy", H)
+                np.save(site_paths.P("H.npy"), H)
                 for p, e in zip(points, err):
                     print(f"  {p['label']:8s} 오차 {e:5.1f} mm" + ("  <-- 큼, 'u' 로 지우고 재측정 고려" if e > 8 else ""))
                 zs = [p["xyz"][2] for p in points]
@@ -199,6 +213,8 @@ def calibrate(cfg, append):
                       f"-> config.yaml motion.z_grasp 에 넣으세요")
     finally:
         cam.release()
+        if wcam is not None:
+            wcam.release()
         robot.disconnect()
         cv2.destroyAllWindows()
 
@@ -218,7 +234,7 @@ if __name__ == "__main__":
     elif a.recompute:
         pts = json.load(open(PTS_PATH))
         H, err = compute_H(pts)
-        np.save(HERE / "H.npy", H)
+        np.save(site_paths.P("H.npy"), H)
         print(f"H.npy 저장 ({len(pts)}점) 평균 오차 {err.mean():.1f}mm 최대 {err.max():.1f}mm")
     else:
         calibrate(cfg, a.append)
