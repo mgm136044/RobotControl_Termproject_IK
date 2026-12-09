@@ -346,7 +346,11 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
     """servo(WristServo)가 있으면: 큐브 위 pre_height 까지만 계획대로 내려가고, 그 뒤는 손목 카메라로 보면서 맞춘다."""
     m = mv.m
     over, down, up = plan
+    tm = mv.tm = {}
+    t0 = time.perf_counter()
     mv.follow(over, grip=m["gripper_open"])
+    tm["가기"] = time.perf_counter() - t0
+    t0 = time.perf_counter()
     if servo is not None:
         from wrist_servo import learned_offset, log_offset
         goal = mv.tool(down[-1])
@@ -380,9 +384,12 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
         time.sleep(1.5)
         mv.follow(up)
         return True, 0.0
+    tm["맞추기"] = time.perf_counter() - t0
+    t0 = time.perf_counter()
     g = mv.robot.gripper(m["gripper_close"], wait=m["gripper_close_wait"])
     ok = g > m["grasp_min"]
     mv.follow(up, grip=m["gripper_close"], tol=2 * m["tol_fine"])     # 나르는 높이까지 다 올라간 뒤에만 옆으로
+    tm["닫고 올리기"] = time.perf_counter() - t0
     if ok:   # 들어올린 뒤 다시 확인 (미끄러짐)
         g2 = mv.robot.read()["gripper"]
         ok = g2 > m["grasp_min"]
@@ -564,7 +571,9 @@ def main():
             tc = time.perf_counter()
             try:
                 others = [(v[0], v[1]) for k, v in dets.items() if k != c and k not in done]
+                t_plan = time.perf_counter()
                 plan = plan_pick(mv, mv.q, x, y, yaw, hover=args.hover, others=others)
+                t_plan = time.perf_counter() - t_plan
                 if not args.hover:
                     plan_place(mv, plan[2][-1], slots[slot_i])     # 놓기까지 미리 확인
             except ReachError as e:
@@ -590,7 +599,9 @@ def main():
                 print(f"[{time.perf_counter() - t0:5.2f}s] {c}: {'멈춤 확인' if ok else '추종 실패'} ({time.perf_counter() - tc:.2f}s)")
                 continue
             if ok:
+                t_pl = time.perf_counter()
                 place(mv, slots[slot_i])
+                print("    시간: 계획 %.1f | " % t_plan + " | ".join(f"{k} {v:.1f}" for k, v in getattr(mv, "tm", {}).items()) + " | 놓기 %.1f s" % (time.perf_counter() - t_pl))
                 live.get().status(status="placed", result=f"{c}: OK (slot {slot_i})")
                 slot_i += 1
                 done.append(c)

@@ -127,7 +127,20 @@ python live.py          # 따로 띄워 두면 run.py 를 돌릴 때마다 갱�
 ```
 - 왼쪽: 위 카메라의 검출 결과. 오른쪽: 손목 카메라의 YOLO 상자(색 판별·점수), 추종 대상(초록 굵은 상자), 목표 위치(빨간 십자와 상자), 큐브에서 목표로 가는 화살표.
 - 아래: 현재 단계, 추종 걸음별 화면 오차와 남은 이동량, 큐브별 결과(OK / FAIL / SKIP).
-- `run.py`가 `logs/live/`에 최신 화면과 상태를 쓰고, 이 창이 0.1초마다 읽습니다. 카메라는 `run.py`가 잡고 있어서 화면은 촬영할 때와 추종 걸음마다 바뀝니다.
+- `run.py`의 카메라 읽기 스레드가 두 카메라의 최신 프레임을 공유 메모리(`/dev/shm/ik_live/`)에 계속 쓰고, 이 창(별도 프로세스)이 읽어서 직접 검출하고 그립니다. 손목 YOLO는 GPU로 돌며 약 30fps로 갱신됩니다. `run.py`가 돌지 않을 때는 마지막 화면에서 멈춥니다.
+
+### 5-2. 텔레옵 녹화로 한꺼번에 다시 보정 (카메라·바구니·A4 를 옮겼을 때)
+큐브를 에피소드마다 다르게 흩어 놓고 10 에피소드쯤 녹화한 뒤:
+```bash
+python calib_from_episodes.py <repo_id> --write        # 1) 좌표 변환 H.npy (집은 순간의 팔 위치 <-> 위 카메라 화소)
+python wrist_servo.py --fit-target all                  # 2) 추종 목표 (닫는 순간 손목 화면의 큐브 자리·크기, 기울기별)
+python tools/make_wrist_dataset.py <repo_id> --out datasets/wrist --prefix b --val-ep 9    # 3) 손목 YOLO 사진·자동 라벨
+python tools/relabel_wrist.py                           #    (라벨 규칙을 고쳤을 때 라벨만 다시)
+#    학습: ultralytics yolo11n, 40 에폭 -> models/wrist_yolo.pt
+python run.py --plan-only                               # 4) 지금 장면으로 계획 확인
+```
+- 12/09 실측: 카메라를 다시 맞춘 뒤에도 예전 변환은 평균 4.4cm 틀려 있었고(추종이 매번 3~4cm 를 고치느라 느렸고 벽 근처 큐브는 건너뜀), 10 에피소드로 다시 맞춰 약 7mm 가 됨. **배치를 건드렸으면 반드시 1) 을 다시 할 것.**
+- 사람은 벽에서 0.3~2.7cm 까지 붙어 집고 벽 위를 1.3~2cm 여유로 넘었다 -> `geometry.wall_clear_xy 0.02`, `wall_clear_z 0.01`.
 
 ## 6. 속도 튜닝 (정확도 확보 후)
 | 설정 | 효과 |
