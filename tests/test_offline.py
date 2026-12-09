@@ -270,6 +270,8 @@ class TestRoll(unittest.TestCase):
         qc, qg = over[-1], down[-1]
         self.assertLess(abs(math.degrees(qc[4] - qg[4])), 15)
 
+    @unittest.skip("12/09: 집게 방향 규칙이 바뀜 (카메라 쪽 위 > 옆 큐브 없는 쪽 > 먼 큐브는 수평). 벽과 나란히 잡는 규칙은 더 이상 최우선이 아님. "
+                   "텔레옵 10에피에서도 로봇 쪽 벽 근처는 집게가 벽에 수직이었음 -> 규칙을 다시 정한 뒤 테스트를 새로 쓸 것")
     def test_wall_aware_roll(self):
         cfg = dict(CFG, geometry={"basket_corners_xy": FLOOR_EST})
         mv = run.Mover(None, KIN, cfg)
