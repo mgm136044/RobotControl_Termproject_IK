@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from wrist_servo import cube_blobs  # noqa: E402
+from wrist_servo import cube_blobs, split_by_color  # noqa: E402
 
 
 def main():
@@ -23,6 +23,8 @@ def main():
     ap.add_argument("--out", default="datasets/wrist")
     ap.add_argument("--every", type=int, default=5)
     ap.add_argument("--cam", default="observation.images.wrist")
+    ap.add_argument("--prefix", default="w", help="파일 이름 머리글 (데이터셋마다 다르게)")
+    ap.add_argument("--val-ep", type=int, default=4, help="검증용으로 뺄 에피소드")
     a = ap.parse_args()
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     ds = LeRobotDataset(a.repo_id)
@@ -35,9 +37,9 @@ def main():
         fr = ds[i]
         img = np.ascontiguousarray((fr[a.cam].permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)[:, :, ::-1])
         h, w = img.shape[:2]
-        bl = cube_blobs(img, min_area=900)
-        split = "val" if int(fr["episode_index"]) == 4 else "train"      # 마지막 에피소드는 검증용
-        name = f"w{i:06d}"
+        bl = split_by_color(img, cube_blobs(img, min_area=900))
+        split = "val" if int(fr["episode_index"]) == a.val_ep else "train"      # 마지막 에피소드는 검증용
+        name = f"{a.prefix}{i:06d}"
         cv2.imwrite(str(out / "images" / split / f"{name}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
         with open(out / "labels" / split / f"{name}.txt", "w") as f:
             for b in bl:
@@ -45,7 +47,7 @@ def main():
                 f.write(f"0 {(x + bw / 2) / w:.6f} {(y + bh / 2) / h:.6f} {bw / w:.6f} {bh / h:.6f}\n")
         n += 1
         n_box += len(bl)
-        if n % 40 == 0 and len(sheet) < 48:
+        if n % 40 == 0 and len(sheet) < 96:
             vis = img.copy()
             for b in bl:
                 x, y, bw, bh = b["box"]
@@ -53,7 +55,7 @@ def main():
             sheet.append(cv2.resize(vis, (320, 240)))
     for k in range(0, len(sheet), 16):
         tiles = sheet[k:k + 16] + [np.zeros((240, 320, 3), np.uint8)] * (16 - len(sheet[k:k + 16]))
-        cv2.imwrite(str(out / "preview" / f"sheet_{k // 16}.jpg"), np.vstack([np.hstack(tiles[r * 4:r * 4 + 4]) for r in range(4)]))
+        cv2.imwrite(str(out / "preview" / f"sheet_{a.prefix}{k // 16}.jpg"), np.vstack([np.hstack(tiles[r * 4:r * 4 + 4]) for r in range(4)]))
     (out / "wrist.yaml").write_text(f"path: {out.resolve()}\ntrain: images/train\nval: images/val\nnames:\n  0: cube\n")
     print(f"사진 {n}장, 박스 {n_box}개 -> {out}/wrist.yaml  (검수: {out}/preview/sheet_*.jpg)")
 

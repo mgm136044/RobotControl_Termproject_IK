@@ -95,7 +95,9 @@ def extract(df, state, frame, kin, ccfg):
                               uv=[prev[gone[0]]["u"], prev[gone[0]]["v"]] if len(gone) == 1 else None,
                               grasp=T[:3, 3].tolist(), tilt=float(np.degrees(np.arccos(np.clip(-T[2, 2], -1, 1)))),
                               release=Tr[:3, 3].tolist(), grip_hold=float(np.median(g[a:b])),
-                              grip_open=float(g[max(0, a - 30):a].max()), next_frame=None))
+                              grip_open=float(g[max(0, a - 30):a].max()), next_frame=None,
+                              index=int(idx[a]), rel_index=int(rel), joints=state[idx[a], :6].tolist(),
+                              R=T[:3, :3].tolist()))
             prev = cur
         # 놓은 큐브의 화면 위치: 다음 집기 순간(팔이 바구니 안) 또는 마지막 프레임에서 찾는다
         for k, e in enumerate(ep_ev):
@@ -104,7 +106,7 @@ def extract(df, state, frame, kin, ccfg):
             proi = paper_roi(img, ccfg["roi"])
             e["uv_paper"] = None
             if e["color"] and proi and e["release"][2] < 0.03:   # 높이서 떨어뜨린 건 굴러서 제외
-                px = detect_pixels(img, dict(ccfg, roi=proi), [e["color"]])
+                px = detect_pixels(img, dict(ccfg, roi=proi, floor_roi=None), [e["color"]])
                 if e["color"] in px:
                     e["uv_paper"] = [px[e["color"]]["u"], px[e["color"]]["v"]]
         events += ep_ev

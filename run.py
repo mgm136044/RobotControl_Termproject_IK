@@ -507,6 +507,7 @@ def main():
     from robot_io import Robot
     cam = Camera(cfg["camera"]["index"], cfg["camera"]["width"], cfg["camera"]["height"],
                  exposure=cfg["camera"].get("exposure"))
+    cam.start_stream(publish="top")                      # 계속 읽기 (최신 프레임 즉시 사용 + 실시간 창 live.py)
     robot = Robot(cfg["robot"]["port"], cfg["robot"]["id"])
     log = TrialLog(cfg["logging"]["trials_csv"])
     robot.set_motion_params(acceleration=m.get("acceleration"), velocity=m.get("velocity"))
@@ -519,6 +520,7 @@ def main():
         try:
             from wrist_servo import WristServo
             wcam = Camera(cfg["camera"].get("wrist_index", "/dev/cam_wrist"), 640, 480)
+            wcam.start_stream(publish="wrist")
             servo = WristServo(cfg, wcam)
             print(f"[run] 손목 카메라 추종 켜짐 (검출 {servo.det.name})")
         except Exception as e:  # noqa: BLE001
