@@ -30,10 +30,11 @@ servo:
   max_step_mm: 12
   max_total_xy_mm: 80   # 처음 위치에서 이보다 멀리 고쳐야 하면 중단 (카메라가 비스듬해 4~5cm 는 정상)
   z_min: 0.012          # 툴이 이 높이 아래로는 안 내려감 (12/08 텔레옵 최저 0.014)
-  settle_s: 0.08        # 한 걸음 뒤 화면을 보기 전 대기
-  flush: 2              # 버릴 카메라 프레임 수 (오래된 화면 방지)
-  step_tol_deg: 2.5     # 중간 걸음은 이 오차 안이면 바로 다음 화면을 봄 (정밀 정지는 닫기 직전에만)
-  use_learned_offset: true   # data/servo_offsets.jsonl: 지난 추종들이 위 카메라 좌표를 고친 만큼 미리 보정해 출발
+  settle_s: 0.2         # 한 걸음 뒤 화면을 보기 전 대기
+  flush: 4              # 버릴 카메라 프레임 수 (오래된 화면 방지)
+  step_tol_deg: 1.5     # 걸음마다 이 오차 안으로 멈춘 뒤 화면을 봄 (12/09: 느슨하게 했더니 나빠짐)
+  step_timeout_s: 0.8
+  use_learned_offset: false  # 12/09: 켰더니 시작 위치가 틀어져 큐브가 화면 밖으로 나감. 기록은 계속 쌓음
   fallback_open_loop: false   # 추종 실패 시 위 카메라 좌표로 그냥 집을지 (false: 닫지 않고 올라감)
 
 kinematics:
@@ -70,7 +71,7 @@ motion:
   tol_fine: 1.5         # 하강/집기 직전 도달 판정 (deg)
                         #   참고: P=16 서보가 부하로 1.5도 안에 못 들어가면 매번 move_timeout(3 s) 를 다 씀 -> 실물에서 확인 후 2~3 검토
   move_timeout: 3.0
-  gripper_open: 45      # [보정 12/08] 텔레옵 집기 직전 중앙값 39 (21~51) -> 위치 오차 여유로 45
+  gripper_open: 32      # [12/09] 넓게 벌리면 옆 큐브를 침. 12/08 텔레옵 21~51, 추종 정확도 약 3mm
   gripper_close: 0
   gripper_close_wait: 0.30
   grasp_check: fixed    # fixed: close_wait 후 1회 읽기 (원래 동작) | settle: 그리퍼 값이 멈출 때까지 읽기 (아래 3개)

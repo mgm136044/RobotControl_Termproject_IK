@@ -195,6 +195,25 @@ class WristServo:
         img = self.cam.read(flush=self.c.get("flush", 2))
         dets = self.det.detect(img)
         b = pick_det(dets, img, self.t, color, last)
+        try:                                                 # 실시간 화면: 모든 YOLO 상자 + 추종 대상 + 목표
+            import live
+            vis = img.copy()
+            for k in dets:
+                x, y, w, h = [int(v) for v in k["box"]]
+                sel = k is b
+                cv2.rectangle(vis, (x, y), (x + w, y + h), (0, 255, 0) if sel else (160, 160, 160), 3 if sel else 1)
+                cv2.putText(vis, f"{box_color(img, k['box'])} {k.get('score', 1):.2f}" + (" <- TRACK" if sel else ""), (x + 4, max(y - 6, 14)), 0, 0.55, (0, 255, 0) if sel else (200, 200, 200), 2)
+            tu, tv, ts = [int(v) for v in self.t]
+            cv2.drawMarker(vis, (tu, tv), (0, 0, 255), cv2.MARKER_CROSS, 36, 2)
+            cv2.rectangle(vis, (tu - ts // 2, tv - ts // 2), (tu + ts // 2, tv + ts // 2), (0, 0, 255), 1)
+            cv2.putText(vis, "target", (tu - ts // 2 + 4, tv - ts // 2 + 18), 0, 0.5, (0, 0, 255), 1)
+            if b is not None:
+                cv2.arrowedLine(vis, (int(b["u"]), int(b["v"])), (tu, tv), (0, 255, 255), 2, tipLength=0.15)
+            else:
+                cv2.putText(vis, f"no {color} cube", (10, 30), 0, 0.8, (0, 0, 255), 2)
+            live.get().wrist(vis)
+        except Exception:  # noqa: BLE001
+            pass
         if b is None:                                        # 왜 못 봤는지 나중에 확인할 수 있게 저장
             d = HERE / "logs" / "img"
             d.mkdir(parents=True, exist_ok=True)
@@ -229,13 +248,17 @@ class WristServo:
                     f.write(json.dumps(dict(d=moved.tolist(), de=(e - prev[0]).tolist(), color=color)) + "\n")
             prev = (e, T_now)
             e_use = e.copy()
-            if np.linalg.norm(e[:2]) > self.c.get("center_first_px", 90):    # 많이 어긋났으면 다가가기보다 가운데 맞추기 먼저
-                e_use[2] = 0.0                                                #   (같이 하면 큐브가 화면 밖으로 나감, 12/09 초록)
-            step = -(self.Minv @ e_use)
+            center = np.linalg.norm(e[:2]) > self.c.get("center_first_px", 90)
+            if center:                                       # 많이 어긋났으면 다가가기보다 가운데 맞추기 먼저 (12/09 초록)
+                e_use[2] = 0.0
+            step = -(self.Minv @ e_use)                      # 목표까지 남은 이동 (툴 x, y, z mm)
+            phase = "center" if center else "approach"
             self.log.append(dict(it=it, u=b["u"], v=b["v"], s=b["s"], e=e.tolist(), step=step.tolist()))
+            import live
+            live.get().status(status=f"servo step {it} ({phase})", line=f"servo {it}: cube ({b['u']:.0f},{b['v']:.0f}) size {b['s']:.0f} | err u {e[0]:+.0f}px v {e[1]:+.0f}px size {e[2]:+.0f}% | move x{step[0]:+.0f} y{step[1]:+.0f} z{step[2]:+.0f} mm")
             if verbose:
                 print(f"    [추종 {it}] 큐브 ({b['u']:.0f},{b['v']:.0f}) 크기 {b['s']:.0f} | 오차 좌우 {e[0]:+.0f}px 상하 {e[1]:+.0f}px 크기 {e[2]:+.0f}% "
-                      f"-> 남은 이동 x{step[0]:+.0f} y{step[1]:+.0f} z{step[2]:+.0f} mm")
+                      f"-> 남은 이동 x{step[0]:+.0f} y{step[1]:+.0f} z{step[2]:+.0f} mm [{phase}]")
             if np.linalg.norm(e[:2]) < tol_px and abs(e[2]) < tol_s:
                 mv.follow([mv.q], tol=mv.m["tol_fine"], timeout=0.5)     # 닫기 전에만 정밀 정지
                 return True
@@ -252,7 +275,7 @@ class WristServo:
                 return False
             path = mv.line(mv.q, p, step=0.005)
             mv.check(mv.q, path, False, "추종 이동")
-            mv.follow(path, tol=self.c.get("step_tol_deg", 2.5), timeout=0.35)   # 중간 걸음은 대충 멈추고 바로 다시 봄
+            mv.follow(path, tol=self.c.get("step_tol_deg", 1.5), timeout=self.c.get("step_timeout_s", 0.8))
         b, _ = self.see(color, last)
         return b is not None and np.linalg.norm(err3(b, self.t)[:2]) < 1.5 * tol_px
 

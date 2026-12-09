@@ -247,14 +247,21 @@ def find_cubes(img, H, ccfg, det: Detector | None = None):
 def shoot(cam, H, ccfg, cfg, tag, img=None, det: Detector | None = None):
     img = cam.read() if img is None else img
     dets, vis = find_cubes(img, H, ccfg, det)
+    frame = vis()
     if cfg["logging"].get("save_images"):
         d = HERE / "logs" / "img"
         d.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(d / f"{tag}.jpg"), vis())
+        cv2.imwrite(str(d / f"{tag}.jpg"), frame)
+    try:
+        import live
+        live.get().top(frame)
+        live.get().status(status="top camera shot", line="top: " + ", ".join(f"{c}({v[0]:.2f},{v[1]:.2f})" for c, v in dets.items()))
+    except Exception:  # noqa: BLE001
+        pass
     return dets
 
 
-def camera_up_turns(mv: Mover, q0, x, y, z, yaw):
+def camera_up_turns(mv: Mover, q0, x, y, z, yaw, others=()):
     """손목 90도 회전 후보(큐브는 90도 대칭)를 '손목 카메라가 위를 향하는 순'으로 정렬.
     카메라가 달린 쪽(Walls.CAM_DIR)이 위로 가면 벽·바닥에서 가장 멀고, 12/08 텔레옵도 항상 그렇게 잡았다
     (추종 목표 화면도 그 방향에서 찍힌 것).
@@ -270,8 +277,14 @@ def camera_up_turns(mv: Mover, q0, x, y, z, yaw):
         if mv.kin.lower[4] <= qk[4] <= mv.kin.upper[4]:
             T = mv.kin.fk(qk)
             up = float(Walls.CAM_DIR[0] * T[2, 0] + Walls.CAM_DIR[1] * T[2, 1])   # 카메라 쪽의 위쪽 성분: 1 = 정확히 위
-            cand.append((-round(up, 1), abs(k), k))
-    return [k for _, _, k in sorted(cand)] or [0]
+            jaw = T[:2, 0] / max(np.linalg.norm(T[:2, 0]), 1e-6)                  # 집게가 벌어지는 방향 (수평 성분)
+            blocked = 0
+            for ox, oy in others:                          # 집게 양쪽 자리에 옆 큐브가 있으면 밀게 됨
+                d = np.array([ox - x, oy - y])
+                along, perp = abs(float(d @ jaw)), abs(float(d[0] * jaw[1] - d[1] * jaw[0]))
+                blocked += along < 0.05 and perp < 0.03
+            cand.append((blocked, -round(up, 1), abs(k), k))
+    return [c[-1] for c in sorted(cand)] or [0]
 
 
 def flat_roll(mv: Mover, q0, x, y, z, yaw):
@@ -295,13 +308,13 @@ def flat_roll(mv: Mover, q0, x, y, z, yaw):
     return best[1]
 
 
-def plan_pick(mv: Mover, q0, x, y, yaw, hover=False):
+def plan_pick(mv: Mover, q0, x, y, yaw, hover=False, others=()):
     """큐브 위(나르는 높이) -> 수직 하강 -> 수직 상승. 벽 검사까지 통과해야 반환 (실패 시 ReachError)."""
     m = mv.m
     zg = m["z_grasp"] + (0.01 if hover else 0.0)
     first = None
     flat = flat_roll(mv, q0, x, y, zg, yaw)
-    options = ([("flat", flat)] if flat is not None else []) + [("turn", t) for t in camera_up_turns(mv, q0, x, y, zg, yaw)]
+    options = ([("flat", flat)] if flat is not None else []) + [("turn", t) for t in camera_up_turns(mv, q0, x, y, zg, yaw, others)]
     for kind, val in options:
         try:
             over = mv.line(q0, (x, y, m["z_carry"]), yaw_end=yaw, step=0.02, wall_normal=mv.wall_normal(x, y),
@@ -548,11 +561,17 @@ def main():
             tries[c] += 1
             tc = time.perf_counter()
             try:
-                plan = plan_pick(mv, mv.q, x, y, yaw, hover=args.hover)
+                others = [(v[0], v[1]) for k, v in dets.items() if k != c and k not in done]
+                plan = plan_pick(mv, mv.q, x, y, yaw, hover=args.hover, others=others)
                 if not args.hover:
                     plan_place(mv, plan[2][-1], slots[slot_i])     # 놓기까지 미리 확인
             except ReachError as e:
                 print(f"  {c}: 건너뜀 - {e}")
+                try:
+                    import live
+                    live.get().status(result=f"{c}: SKIP ({'wall' if '벽' in str(e) else 'reach'})")
+                except Exception:  # noqa: BLE001
+                    pass
                 log.log(color=c, x=f"{x:.4f}", y=f"{y:.4f}", yaw=f"{yaw:.1f}", attempt=tries[c],
                         success=0, elapsed_s=0, note=str(e)[:80])
                 tries[c] = 99
@@ -560,13 +579,17 @@ def main():
                     print("--stop-on-fail: 마무리")
                     break
                 continue
+            import live
+            live.get().status(status="going to cube", cube=c, line=f"--- {c} at ({x:.3f},{y:.3f}) try {tries[c]}")
             ok, g = pick(mv, plan, hover=args.hover, servo=servo, color=c)
+            live.get().status(status="grasped -> placing" if ok else "grasp failed", result=None if ok else f"{c}: FAIL (grip {g:.1f})")
             if args.hover:
                 done.append(c)
                 print(f"[{time.perf_counter() - t0:5.2f}s] {c}: {'멈춤 확인' if ok else '추종 실패'} ({time.perf_counter() - tc:.2f}s)")
                 continue
             if ok:
                 place(mv, slots[slot_i])
+                live.get().status(status="placed", result=f"{c}: OK (slot {slot_i})")
                 slot_i += 1
                 done.append(c)
                 cur_xy = slots[slot_i - 1]

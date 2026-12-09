@@ -22,3 +22,5 @@ models/
 H_test*.npy
 photos/
 .DS_Store
+# 실시간 화면용 임시 파일 (live.py)
+logs/live/
