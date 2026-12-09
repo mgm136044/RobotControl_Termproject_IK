@@ -173,6 +173,7 @@ geometry:
   basket_corners_xy: []   # 연구실에서는 아직 모름 (강의실 값 [[0.506,0.517],[0.514,0.178],[0.079,0.118],[0.052,0.338]] 은 쓰지 않음). 벽은 rim_from_camera 로 찾음
   # [12/09] 바구니 테두리는 실행할 때마다 위 카메라 화면에서 찾는다 (basket_vision.py). 바구니가 움직여도 반영됨.
   rim_from_camera: true
+  rim_white_desk: true        # [연구실 12/09] 책상까지 흰색: 바구니를 '책상이 살짝 더 누렇다'(Lab b)로 가름 (basket_vision.WHITE_DESK)
   wall_roll_from_rim: true    # [연구실 12/09] 벽 가까운 큐브의 집게 방향 규칙(kinematics.wall_aware_roll)을 화면에서 찾은 테두리로 적용
   wall_roll_inset: 0.025      #   테두리 선에서 안쪽 벽 아래까지
   cam_away_from_wall: true    # [연구실 12/09 밤] 벽에서 8cm 안 큐브: 손목 카메라가 벽 반대쪽(바구니 안)을 향하는 손목 방향을 먼저 고름 (사용자 제안)

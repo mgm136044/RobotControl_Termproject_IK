@@ -293,6 +293,7 @@ def find_basket(img, H, cfg, ccfg, walls):
         return walls, ccfg
     try:
         import basket_vision as bv
+        bv.WHITE_DESK = bool(g.get("rim_white_desk"))
         r = bv.detect_rim(img, H, tuple(g.get("basket_size", (0.435, 0.29))), inset=0.0, mag=g.get("rim_mag"))
         if r is None:
             print("[주의] 화면에서 바구니 테두리를 못 찾음 -> 저장된 벽 위치 사용")

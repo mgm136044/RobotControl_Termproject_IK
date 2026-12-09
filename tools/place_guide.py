@@ -46,6 +46,7 @@ def main():
     Hi = np.linalg.inv(H)
     ccfg = load_colors()
     g = cfg.get("geometry") or {}
+    bv.WHITE_DESK = bool(g.get("rim_white_desk"))
     slots = [tuple(s) for s in cfg["place_slots"]]
     rect = a4_rect(slots)
     to_px = lambda xy: cv2.perspectiveTransform(np.float64(xy).reshape(-1, 1, 2), Hi).reshape(-1, 2).round().astype(np.int32)

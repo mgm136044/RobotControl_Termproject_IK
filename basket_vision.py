@@ -23,10 +23,13 @@ def _proj(H, uv):
     return cv2.perspectiveTransform(np.float64(uv).reshape(-1, 1, 2), H).reshape(-1, 2)
 
 
+WHITE_DESK = False   # geometry.rim_white_desk (연구실 true). True 이고 화면의 45% 넘게 흰색이면 책상까지 흰 것으로 보고 다르게 가름
+
+
 def _mask(img):
     hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
     white = (hsv[..., 1] < 60) & (hsv[..., 2] > 150)
-    white_desk = white.mean() > 0.45
+    white_desk = WHITE_DESK and white.mean() > 0.45         # 강의실 사진은 38~39% (설정을 켜지 않으면 항상 원래 방법)
     if white_desk:
         # 책상까지 흰색(연구실): 책상은 바구니·종이보다 살짝 누렇다 -> 흰 화소 안에서 노란 기(Lab b)로 다시 가름.
         # 차이가 8비트로 2~4단계뿐이라 실수로 넓게 평균한 뒤 계산한다 (8비트 그대로 가르면 화면마다 테두리가 10cm 씩 흔들림, 12/09)
