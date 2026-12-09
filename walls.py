@@ -23,12 +23,14 @@ UNMEASURED_EXTRA_XY = 0.02      # 측정 안 한 추정 벽이면 수평 여유�
 
 class Walls:
     # 그리퍼 몸통: 집게 끝에서 접근축 반대로 BODY_BACK(m) 지점 둘레에 반지름 BODY_RADIUS 고리
-    # 손목 카메라: 그리퍼 왼쪽(툴 +y: 모든 관절 0 인 정면 자세에서 로봇 왼쪽)에 고정. 12/09 측정 카메라~큐브 약 9cm
+    # 손목 카메라: 그리퍼 왼쪽에 고정 (방향은 아래 CAM_DIR). 12/09 측정 카메라~큐브 약 9cm
     BODY_BACK = (0.05, 0.09)
     BODY_RADIUS = 0.028
     CAM_BACK = (0.06, 0.09, 0.12)
     CAM_SIDE = (0.035, 0.06)      # 그리퍼 축에서 카메라 쪽으로 떨어진 거리 (m)
     CAM_HALF = 0.02               # 카메라 폭의 절반
+    # 카메라가 달린 방향 (툴 x, y 성분). 12/08 텔레옵: 기울여 잡은 20회 모두 이 방향이 위를 향함 (툴 +x 에서 124도, 흩어짐 11도)
+    CAM_DIR = (-0.56, 0.83)
 
     def __init__(self, rim_xy, top_z, clear_xy=0.03, clear_z=0.02, measured=False):
         self.rim = np.asarray(rim_xy, float)
@@ -76,7 +78,9 @@ class Walls:
             pts += [c + Walls.BODY_RADIUS * (np.cos(t) * xa + np.sin(t) * ya) for t in np.linspace(0, 2 * np.pi, 8, endpoint=False)]
         for back in Walls.CAM_BACK:                 # 손목 카메라 (툴 +y 쪽)
             c = tip - ax * back
-            pts += [c + ya * d + xa * h for d in Walls.CAM_SIDE for h in (-Walls.CAM_HALF, Walls.CAM_HALF)]
+            side = Walls.CAM_DIR[0] * xa + Walls.CAM_DIR[1] * ya
+            across = -Walls.CAM_DIR[1] * xa + Walls.CAM_DIR[0] * ya
+            pts += [c + side * d + across * h for d in Walls.CAM_SIDE for h in (-Walls.CAM_HALF, Walls.CAM_HALF)]
         if holding:                                 # 2.5cm 큐브가 집게 사이에 매달림
             pts += [tip + ax * s for s in (0.0125, 0.025)]
         return np.array(pts)

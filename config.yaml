@@ -21,15 +21,16 @@ camera:
 # ===== 손목 카메라 추종 (wrist_servo.py) =====
 # 큐브 위 pre_height 까지는 위 카메라 좌표로 가고, 그 뒤는 손목 화면의 큐브가 '사람이 잡던 순간의 자리·크기'가 되도록 고쳐 가며 내려감
 servo:
-  enabled: false        # 12/09: 아직 수렴하지 않음(화면-집게 관계가 자세에 따라 달라짐). 켜려면 true 또는 고친 뒤
+  enabled: true
   detector: auto        # auto: models/wrist_yolo.pt 가 있으면 YOLO, 없으면 채도 마스크 | yolo | mask
-  pre_height: 0.05      # 집는 높이보다 이만큼 위에서 추종 시작 (m)
-  gain: 0.7             # 한 번에 오차의 몇 할을 고칠지
-  tol_px: 18            # 화면 오차가 이 안이면 맞은 것으로 봄 (12/08 텔레옵 집기 흩어짐 22~35 px)
-  max_step_xy_mm: 12
-  max_step_z_mm: 15
-  max_total_xy_mm: 45   # 처음 위치에서 이보다 멀리 고쳐야 하면 중단
+  pre_height: 0.03      # 집는 높이보다 이만큼 위에서 추종 시작 (m)
+  gain: 0.6             # 한 번에 남은 이동의 몇 할을 갈지
+  tol_px: 25            # 화면 오차(목표 크기 환산)가 이 안이고
+  tol_size: 10          # 크기 차이가 이 % 안이면 맞은 것으로 봄
+  max_step_mm: 12
+  max_total_xy_mm: 80   # 처음 위치에서 이보다 멀리 고쳐야 하면 중단 (카메라가 비스듬해 4~5cm 는 정상)
   z_min: 0.012          # 툴이 이 높이 아래로는 안 내려감 (12/08 텔레옵 최저 0.014)
+  fallback_open_loop: false   # 추종 실패 시 위 카메라 좌표로 그냥 집을지 (false: 닫지 않고 올라감)
 
 kinematics:
   urdf: urdf/so101_new_calib.urdf

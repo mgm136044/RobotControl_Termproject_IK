@@ -254,7 +254,8 @@ def shoot(cam, H, ccfg, cfg, tag, img=None, det: Detector | None = None):
 
 def camera_up_turns(mv: Mover, q0, x, y, z, yaw):
     """손목 90도 회전 후보(큐브는 90도 대칭)를 '손목 카메라가 위를 향하는 순'으로 정렬.
-    카메라는 그리퍼 왼쪽(툴 +y)에 달려 있어, 그쪽이 위로 가면 벽·바닥에서 가장 멀다.
+    카메라가 달린 쪽(Walls.CAM_DIR)이 위로 가면 벽·바닥에서 가장 멀고, 12/08 텔레옵도 항상 그렇게 잡았다
+    (추종 목표 화면도 그 방향에서 찍힌 것).
     수직으로 내려갈 때는 어느 쪽도 위가 아니므로 덜 돌리는 쪽을 먼저 쓰고, 벽 검사에 걸리면 다음 후보로 넘어간다."""
     try:
         q = np.array(mv.ik(x, y, z, yaw=yaw, seed=q0), float)
@@ -265,7 +266,8 @@ def camera_up_turns(mv: Mover, q0, x, y, z, yaw):
         qk = q.copy()
         qk[4] += k * math.pi / 2
         if mv.kin.lower[4] <= qk[4] <= mv.kin.upper[4]:
-            up = float(mv.kin.fk(qk)[2, 1])            # 카메라 쪽(툴 +y)의 위쪽 성분: 1 = 정확히 위
+            T = mv.kin.fk(qk)
+            up = float(Walls.CAM_DIR[0] * T[2, 0] + Walls.CAM_DIR[1] * T[2, 1])   # 카메라 쪽의 위쪽 성분: 1 = 정확히 위
             cand.append((-round(up, 1), abs(k), k))
     return [k for _, _, k in sorted(cand)] or [0]
 
@@ -301,7 +303,7 @@ def plan_place(mv: Mover, q0, slot):
     return over, down, up
 
 
-def pick(mv: Mover, plan, hover=False, servo=None):
+def pick(mv: Mover, plan, hover=False, servo=None, color=None):
     """servo(WristServo)가 있으면: 큐브 위 pre_height 까지만 계획대로 내려가고, 그 뒤는 손목 카메라로 보면서 맞춘다."""
     m = mv.m
     over, down, up = plan
@@ -311,7 +313,11 @@ def pick(mv: Mover, plan, hover=False, servo=None):
         pre = (mv.cfg.get("servo") or {}).get("pre_height", 0.05)
         mv.follow(mv.line(mv.q, (goal[0], goal[1], m["z_grasp"] + pre), step=0.01), tol=m["tol_fine"])
         z_min = (mv.cfg.get("servo") or {}).get("z_min", 0.012)
-        if not servo.descend(mv, z_min, stop_above=0.01 if hover else 0.0):
+        if not servo.descend(mv, z_min, color=color):
+            if hover or not (mv.cfg.get("servo") or {}).get("fallback_open_loop", False):
+                p = mv.tool(mv.q)
+                mv.follow(mv.line(mv.q, (p[0], p[1], m["z_carry"]), step=0.01))
+                return False, -1.0                          # 못 맞췄으면 닫지 않고 올라감
             print("    추종 실패 -> 위 카메라 좌표로 그대로 내려감")
             mv.follow(mv.line(mv.q, goal, step=0.01), tol=m["tol_fine"])
         p = mv.tool(mv.q)
@@ -473,7 +479,7 @@ def main():
     finished = aborted = False
 
     try:
-        mv.goto_motor(home)
+        mv.goto_motor(home, check=False)       # 휴식 자세 <-> home 은 가르쳐 둔 안전한 이동 (휴식 자세가 바구니 모서리 바로 옆)
         input(">>> Enter 를 누르면 시작 (타이머 시작, Ctrl+C = 그 자리 정지)")
         t0 = time.perf_counter()
         dets = shoot(cam, H, ccfg, cfg, f"{log.run_id}_0", det=det)
@@ -516,10 +522,10 @@ def main():
                     print("--stop-on-fail: 마무리")
                     break
                 continue
-            ok, g = pick(mv, plan, hover=args.hover, servo=servo)
+            ok, g = pick(mv, plan, hover=args.hover, servo=servo, color=c)
             if args.hover:
                 done.append(c)
-                print(f"[{time.perf_counter() - t0:5.2f}s] {c}: 위에 멈춤 확인 ({time.perf_counter() - tc:.2f}s)")
+                print(f"[{time.perf_counter() - t0:5.2f}s] {c}: {'멈춤 확인' if ok else '추종 실패'} ({time.perf_counter() - tc:.2f}s)")
                 continue
             if ok:
                 place(mv, slots[slot_i])
@@ -549,7 +555,7 @@ def main():
         log.log(color="TOTAL", attempt=sum(min(t, m['max_retries'] + 1) for t in tries.values()),
                 success=len(done), elapsed_s=f"{total:.2f}")
         if cfg.get("rest_pose"):
-            mv.goto_motor(cfg["rest_pose"])                 # 접힌 휴식 자세로 내린 뒤 토크 OFF
+            mv.goto_motor(cfg["rest_pose"], check=False)    # 접힌 휴식 자세로 내린 뒤 토크 OFF
         finished = True
     except Abort as e:
         aborted = True
