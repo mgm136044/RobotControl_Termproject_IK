@@ -3,14 +3,40 @@
 # 표시된 [보정] 값은 실물에서 calib_homography.py 결과로 채운다.
 
 robot:
-  port: /dev/ttyACM0          # [환경] ls /dev/ttyACM*
-  id: my_so101                # [환경] lerobot-calibrate 때 쓴 --robot.id (캘리브레이션 파일명)
+  # [환경] 로봇 USB 포트. 추측해서 넣지 말고 확인할 것 (비워 두면 null -> 연결 시 안내와 함께 멈춤)
+  #   리눅스: ls /dev/serial/by-id/   맥: lerobot-find-port
+  port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5AE6085961-if00   # 실습실 PC 팔로워 (12/08 새 보드, by-id 고정 경로)
+  # [환경] lerobot-calibrate 때 쓴 --robot.id. ~/.cache/huggingface/lerobot/calibration/robots/so_follower/<id>.json
+  #   실습실 PC: term_follower (lerobot-record 와 같은 id, my_awesome_* 쓰지 말 것) / 맥 로봇 PC: follower1
+  id: term_follower
 
 camera:
-  index: 0                    # [환경] 바구니 위 고정 카메라. 숫자 또는 /dev/video2 같은 경로
+  # [환경] 바구니 위 고정 카메라. 숫자 또는 경로. 실습실 PC: /dev/cam_top (udev 링크, USB 포트 기준) / 맥: lerobot-find-cameras opencv
+  index: /dev/cam_top
   width: 640                 # 받은 탑뷰 사진과 동일 (LeRobot 녹화 설정)
   height: 480
   exposure: null              # 조명 흔들리면 숫자로 고정 (예: 150)
+  wrist_index: /dev/cam_wrist # [환경] 손목 카메라 (추종용)
+
+# ===== 손목 카메라 추종 (wrist_servo.py) =====
+# 큐브 위 pre_height 까지는 위 카메라 좌표로 가고, 그 뒤는 손목 화면의 큐브가 '사람이 잡던 순간의 자리·크기'가 되도록 고쳐 가며 내려감
+servo:
+  enabled: true
+  detector: auto        # auto: models/wrist_yolo.pt 가 있으면 YOLO, 없으면 채도 마스크 | yolo | mask
+  pre_height: 0.03      # 집는 높이보다 이만큼 위에서 추종 시작 (m)
+  gain: 0.8             # 한 번에 남은 이동의 몇 할을 갈지
+  tol_px: 25            # 화면 오차(목표 크기 환산)가 이 안이고
+  tol_size: 10          # 크기 차이가 이 % 안이면 맞은 것으로 봄
+  max_step_mm: 20
+  max_total_xy_mm: 80   # 처음 위치에서 이보다 멀리 고쳐야 하면 중단 (카메라가 비스듬해 4~5cm 는 정상)
+  z_min: 0.012          # 툴이 이 높이 아래로는 안 내려감 (12/08 텔레옵 최저 0.014)
+  weights: models/wrist_yolo.pt   # 손목 YOLO. 12/09 15에피 학습본. 이전(12/08 5에피, 5/5 65초 성공 때 쓴 것) = models/wrist_yolo_v1_1208.pt
+  settle_s: 0.2         # 한 걸음 뒤 화면을 보기 전 대기
+  flush: 4              # 버릴 카메라 프레임 수 (오래된 화면 방지)
+  step_tol_deg: 1.5     # 걸음마다 이 오차 안으로 멈춘 뒤 화면을 봄 (12/09: 느슨하게 했더니 나빠짐)
+  step_timeout_s: 0.8
+  use_learned_offset: false  # 12/09: 켰더니 시작 위치가 틀어져 큐브가 화면 밖으로 나감. 기록은 계속 쌓음
+  fallback_open_loop: false   # 추종 실패 시 위 카메라 좌표로 그냥 집을지 (false: 닫지 않고 올라감)
 
 kinematics:
   urdf: urdf/so101_new_calib.urdf
@@ -19,46 +45,108 @@ kinematics:
   joint_offset_deg: {shoulder_pan: 0, shoulder_lift: 0, elbow_flex: 0, wrist_flex: 0, wrist_roll: 0}
   limit_margin_deg: 3
   tool_offset: [0.0, 0.0, 0.0]  # 툴 프레임 기준 집는 점 미세조정 (m)
-  max_tilt_deg: 45              # 집기/놓기 높이에서 수직으로 안 닿을 때 기울일 최대 각도
+  max_tilt_deg: 65              # 집기/놓기 높이에서 수직으로 안 닿을 때 기울일 최대 각도 (12/08 텔레옵: 먼 큐브를 54~59도로 집음)
+  flat_tilt_deg: 40             # 집을 때 기울기가 이보다 크면(먼 큐브) 집게가 벌어지는 방향을 지면과 수평으로, 카메라 쪽을 위로
   max_tilt_transit_deg: 70      # 공중(나르는 높이)에서는 많이 기울여도 됨
+  wall_aware_roll: true         # 벽 가까운 큐브: 집게 닫힘 방향을 가까운 벽과 평행하게 (geometry.basket_corners_xy 가 있어야 동작)
+  wall_near_m: 0.04             # 큐브 중심이 벽에서 이 거리 안이면 위 규칙 적용
 
 motion:
-  z_grasp: 0.020        # [보정] 집는 높이 (calib_homography 가 출력하는 평균 z)
-  z_approach: 0.060     # 큐브 바로 위 접근 높이 (여기서 수직 하강)
-  z_carry: 0.130        # 나르는 높이 (바구니 벽 9cm + 큐브 + 여유)
-  z_release: 0.045      # A4 위 놓는 높이 (책상 기준 2~3cm 위가 되도록)
+  z_grasp: 0.025        # [보정 12/08 에피소드] 텔레옵 집기 z 중앙값 0.029(수직), 최저 0.014 -> 조금 깊게
+  z_approach: 0.060     # 이 높이 아래에서는 max_tilt_deg, 위에서는 max_tilt_transit_deg 로 기울기 제한
+  z_carry: 0.150        # 나르는 높이. [12/08] 0.13 이면 관절이 따로 움직일 때 벽 위를 0.09까지 스침(시뮬레이션) -> 0.15 (최저 0.117)
+  z_release: 0.022      # [12/09] 종이에 거의 닿는 높이에서 놓음 (튕겨 나감 방지). 12/08 텔레옵 놓기 중앙값 0.026, 최저 0.009
   dx: 0.0               # [보정] 집기 위치 보정 (m) - 실제 10회 평균 오차의 반대 부호
   dy: 0.0
-  acceleration: 60      # STS3215 Acceleration (0=제한없음, 클수록 빠름 1~254)  -> 속도튜닝
+  vmax_deg_s: 90        # 관절 속도 상한 (가장 많이 도는 관절 기준, deg/s). 12/08 텔레옵 90% 구간 98. --slow 는 1/3
+  amax_deg_s2: 360      # 가감속 (deg/s^2). --slow 는 1/3
+  track_abort_deg: 8    # 움직이는 중: 명령-실제 차이가 (이 값 + gain x 명령속도) 를 0.25초 넘게 벗어나면 충돌로 보고 정지
+  track_abort_gain: 0.2 #   90도/s 에서 26도, --slow(30도/s) 에서 14도. 12/08 텔레옵 빠를 때 차이 중앙값 13도
+  sag_gain: 0.35        # 정밀 정지 때 (목표-실제)의 이 비율만큼 명령에 더해 처짐을 메움 (50Hz 로 반복)
+  sag_max_deg: 6        # 관절당 더하는 양의 상한
+  settle_abort_deg: 10  # 도착 후 0.6초가 지나도 이만큼 벌어져 있으면 막힘으로 보고 정지 (텔레옵 정지 시 99% 4도)
+  acceleration: 60      # STS3215 모터 내부 가속 제한 (0=제한없음, 1~254). 경로 속도는 vmax/amax 로 조절
+                        #   참고: LeRobot 은 연결 시 254 로 설정함
   velocity: 0           # Goal_Velocity (0=최대)
   tol_transit: 6.0      # 허공 이동 도달 판정 (deg) - 크게 하면 빨라짐
   tol_fine: 1.5         # 하강/집기 직전 도달 판정 (deg)
+                        #   참고: P=16 서보가 부하로 1.5도 안에 못 들어가면 매번 move_timeout(3 s) 를 다 씀 -> 실물에서 확인 후 2~3 검토
   move_timeout: 3.0
-  skip_approach: false  # true: 접근점 생략하고 나르는 높이에서 바로 하강 (빠름, 덜 정확)
-  gripper_open: 45      # [보정] 0(닫힘)~100(열림). 큐브(2.5cm)보다 조금 넓게
+  gripper_open: 32      # [12/09] 넓게 벌리면 옆 큐브를 침. 12/08 텔레옵 21~51, 추종 정확도 약 3mm
   gripper_close: 0
   gripper_close_wait: 0.30
+  grasp_check: fixed    # fixed: close_wait 후 1회 읽기 (원래 동작) | settle: 그리퍼 값이 멈출 때까지 읽기 (아래 3개)
+                        #   참고: 시뮬레이션상 acc 60 에서는 빈손이어도 0.30 s 뒤 값이 아직 grasp_min 보다 큼 (들어올린 뒤 2차 확인에서 걸러짐)
+  gripper_settle_eps: 0.5     # settle: 30 ms 사이 변화가 이보다 작으면 멈춘 것으로 봄
+  gripper_settle_min: 0.10    # settle: 최소 대기 (s)
+  gripper_settle_max: 0.60    # settle: 최대 대기 (s)
   gripper_open_wait: 0.10
-  grasp_min: 6          # [보정] 닫은 뒤 그리퍼 값이 이보다 크면 '큐브 잡힘'
+  grasp_min: 5          # [보정 12/08] 큐브 잡음 7.8~8.8, 빈손 닫힘 1~3 의 중간
   max_retries: 2
-  reshoot_after_place: false   # true: 매번 놓은 뒤 재촬영 (큐브가 밀렸을 때 안전)
+  reshoot_after_place: false   # (legacy 모드 전용) true: 매번 놓은 뒤 재촬영. instance 모드는 task.reshoot 사용
+
+# ===== 작업 방식 =====
+task:
+  mode: instance        # instance: 큐브 '개체' 단위 (같은 색 여러 개, 9개 대응) | legacy: 원래 방식 (색마다 1개, 5개)
+  n_cubes: 5            # 옮길 개수. 5 | 9 | 0(= 바구니가 빌 때까지, 놓을 자리 수가 상한)
+  reshoot: every        # every: 놓을 때마다 재촬영 (기본) | on_fail: 실패했을 때만 재촬영 (목록만 관리)
+                        #   비용: 재촬영 1회 = 프레임 읽기 약 0.12~0.16 s(flush 3, 25 fps) + 검출 2~10 ms
+                        #   9개면 약 1.1~1.4 s 추가. 대신 집다가 옆 큐브를 밀었을 때 헛집기(1회 약 3~5 s) 를 막음
+  match_dist: 0.02      # 재촬영 결과를 기존 목록과 짝짓는 거리 (m)
+  max_empty_shots: 3    # 남은 큐브가 안 보일 때 홈에서 다시 찍는 최대 횟수
+
+# ===== 검출기 =====
+detector:
+  backend: hsv          # hsv (기본, 12/10) | yolo | hybrid.  yolo 가 실패하면 자동으로 HSV 사용
+  fallback: true        # YOLO 로드/추론 실패, 검출 수 부족 시 HSV 로 대체
+  yolo:
+    weights: models/cubes_yolo.onnx   # 레포에 넣지 않음 (train_yolo.py 결과를 여기에 복사)
+    runtime: auto       # auto(.onnx->onnxruntime, .pt->PyTorch) | onnx | torch
+    device: auto        # torch 용: auto(mps 있으면 mps) | mps | cpu
+    onnx_provider: coreml   # onnx 용: coreml (맥 실측 약 5 ms) | cpu (약 11 ms)
+    conf: 0.35
+    iou: 0.5
+    imgsz: 640
+    angle_s_min: 60     # 박스 안 큐브 마스크(채도) 최소값 -> 회전각 계산
 
 # 촬영 자세: 카메라가 바구니를 볼 때 팔이 가리지 않는 자세 (모터 deg). --teach 로 측정
-# 아래 값은 URDF 상 툴이 베이스 앞 16cm, 높이 11cm 에 오는 자세 (반드시 실물 확인 후 --teach 값으로 교체)
-home_pose: {shoulder_pan: 0.0, shoulder_lift: -70.0, elbow_flex: 40.0, wrist_flex: 90.0, wrist_roll: 0.0, gripper: 30.0}
+# [보정 12/08] ep4 녹화 중 팔을 A4 쪽 위로 든 자세 (툴 x0.26 y-0.07 z0.20). 이 프레임에서 바구니 ROI 가림 없음 확인
+home_pose: {shoulder_pan: 15.8, shoulder_lift: -45.1, elbow_flex: 17.8, wrist_flex: 54.9, wrist_roll: 27.5, gripper: 45.0}
 
-# A4 위 놓는 자리 5개 [x, y] (m). --teach 로 A4 위치를 재서 입력
+# 종료 시 토크 OFF 전에 내려놓을 접힌 휴식 자세 (12/08 녹화 에피소드 시작 자세). 지우면 기존처럼 home 에서 토크 OFF
+rest_pose: {shoulder_pan: -9.9, shoulder_lift: -97.8, elbow_flex: 91.6, wrist_flex: 71.3, wrist_roll: -6.5, gripper: 2.0}
+
+# A4 위 놓는 자리 5개 [x, y] (m). [보정 12/08] 라이브 화면의 A4 를 H 로 변환해 바구니 쪽 가장자리에 배치 (가장자리에서 4cm 이상)
+# A4 를 옮기면 다시 정할 것
 place_slots:
-  - [0.20, -0.12]
-  - [0.24, -0.12]
-  - [0.20, -0.16]
-  - [0.24, -0.16]
-  - [0.22, -0.20]
+  # [12/09 새 좌표 변환] A4 는 x 0.14~0.42, y -0.235~-0.04. 사람이 놓은 자리 중앙 (0.27,-0.13). 가장자리에서 6cm 이상. 먼 줄부터 채움
+  - [0.225, -0.16]
+  - [0.275, -0.16]
+  - [0.20, -0.10]
+  - [0.25, -0.10]
+  - [0.30, -0.10]
 place_yaw: null         # 놓을 때 집게 방향 (deg). null = 집을 때 손목 각도 유지 (손목 회전 시간 절약)
+
+# 9개 대비 놓을 자리: A4 안 3x3 격자 (instance 모드에서 사용. legacy 모드는 위 place_slots)
+place_grid:
+  use: true
+  a4_corners_xy: []       # [보정] --teach 로 잰 A4 네 꼭짓점 [x, y] (m). 넣으면 격자 중심을 자동으로 정함
+  center_xy: [0.239, -0.128]   # a4_corners_xy 가 비었을 때 격자 중심. 12/08 사진 추정 배치 기준 (실측 후 교체)
+  yaw_deg: 0
+  rows: 3
+  cols: 3
+  pitch: 0.05             # 큐브 2.5 cm + 틈 2.5 cm (근거: slots.py 설명)
+  edge_margin: 0.03       # 큐브 중심 ~ A4 가장자리 최소 거리
+  fill_from_xy: [0.25, 0.25]   # 바구니 쪽 기준점. 여기서 가까운 자리부터 채움 (basket_corners_xy 가 있으면 그 중심)
 
 geometry:
   # 바구니 안쪽 네 구석 [x, y] (m). --teach 로 측정 후 python kinematics.py --reach 로 도달 확인
-  basket_corners_xy: []
+  # [12/08 근사] 바구니 ROI 를 10% 줄여 H 로 변환 (먼 쪽은 H 외삽이라 cm 단위 오차)
+  # 벽 충돌 검사(walls.py)는 data/basket_rim.json (--teach-basket 측정값)이 없으면 이 값을 벽으로 쓴다
+  basket_corners_xy: [[0.506, 0.517], [0.514, 0.178], [0.079, 0.118], [0.052, 0.338]]
+  wall_top_z: 0.09      # [측정 필요] 바구니 벽 윗면 높이 (책상 위 9cm 가정). 측정값이 있으면 그것을 씀
+  wall_clear_xy: 0.02   # [12/09 텔레옵 10에피] 사람은 벽에서 0.3~2.7cm 까지 붙어 집었음 -> 3cm 에서 줄임
+  wall_clear_z: 0.01    # 벽 윗면 + 이 높이보다 낮으면 충돌 위험. 사람은 벽 위를 1.3~2cm 여유로 넘음 -> 2cm 에서 줄임
 
 logging:
   trials_csv: logs/trials.csv

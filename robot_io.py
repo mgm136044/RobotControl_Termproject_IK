@@ -11,9 +11,17 @@ ARM_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wris
 ALL_JOINTS = ARM_JOINTS + ["gripper"]
 
 
+# LeRobot 버전별 모듈 위치
+#   최신(0.6.0 에서 확인): lerobot.robots.so_follower  (SO101Follower = SOFollower, SO101FollowerConfig = SOFollowerRobotConfig)
+#   예전 버전            : lerobot.robots.so101_follower
+#   더 예전 버전         : lerobot.common.robots.so101_follower
+FOLLOWER_MODULES = ("lerobot.robots.so_follower", "lerobot.robots.so101_follower",
+                    "lerobot.common.robots.so101_follower")
+
+
 def _import_follower():
     errs = []
-    for mod in ("lerobot.robots.so101_follower", "lerobot.common.robots.so101_follower"):
+    for mod in FOLLOWER_MODULES:
         try:
             m = __import__(mod, fromlist=["SO101Follower", "SO101FollowerConfig"])
             return m.SO101Follower, m.SO101FollowerConfig
@@ -23,7 +31,13 @@ def _import_follower():
 
 
 class Robot:
-    def __init__(self, port: str, robot_id: str = "my_so101", calibrate: bool = False):
+    def __init__(self, port: str, robot_id: str = "follower1", calibrate: bool = False, configure: bool = True):
+        """configure=False: 통신만 연결 (토크·설정을 건드리지 않음. 팔이 토크로 버티고 있을 때 --rest 용).
+        robot_id: lerobot-calibrate 때 쓴 --robot.id. 캘리브레이션 파일
+          ~/.cache/huggingface/lerobot/calibration/robots/so_follower/<id>.json  (0.6.0 기준 경로) 이 있어야 함"""
+        if not port:
+            raise RuntimeError("config.yaml robot.port 가 비어 있음. 맥: lerobot-find-port 또는 ls /dev/tty.usbmodem* , "
+                               "리눅스: ls /dev/serial/by-id/ 또는 ls /dev/ttyACM* 로 확인해서 넣으세요")
         Follower, Cfg = _import_follower()
         try:
             cfg = Cfg(port=port, id=robot_id, use_degrees=True, cameras={})
@@ -32,7 +46,10 @@ class Robot:
                 "이 LeRobot 버전의 SO101FollowerConfig 에 use_degrees 옵션이 없습니다. "
                 "lerobot >= 0.3 으로 업데이트하세요.") from e
         self.robot = Follower(cfg)
-        self.robot.connect(calibrate=calibrate)
+        if configure:
+            self.robot.connect(calibrate=calibrate)    # LeRobot 설정 (잠깐 토크 OFF 후 다시 ON)
+        else:
+            self.robot.bus.connect()
         self.bus = self.robot.bus
         self._last_goal = None
 
@@ -46,14 +63,25 @@ class Robot:
                 if val is None:
                     continue
                 try:
-                    self.bus.write(reg, m, int(val), normalize=False)
+                    self.bus.write(reg, m, int(val), normalize=False, num_retry=5)
                 except TypeError:
                     self.bus.write(reg, m, int(val))
                 except Exception as e:  # noqa: BLE001
                     print(f"[robot] {reg} 설정 실패({m}): {e}")
 
     def torque(self, on: bool):
-        (self.bus.enable_torque if on else self.bus.disable_torque)()
+        # 가끔 응답 패킷이 한 번 빠진다(12/08, 12/09 실측) -> 재시도
+        (self.bus.enable_torque if on else self.bus.disable_torque)(num_retry=5)
+
+    def safe_torque_on(self):
+        """목표 위치를 현재 위치로 맞춘 뒤 토크 ON (예전 목표로 튀지 않게)."""
+        cur = self.read()
+        self.bus.sync_write("Goal_Position", cur)
+        self.bus.enable_torque(num_retry=5)
+
+    def hold_on_exit(self):
+        """종료할 때 토크를 끄지 않음 -> 팔이 그 자리에 고정 (충돌·Ctrl+C 정지 후 떨어지지 않게)."""
+        self.robot.config.disable_torque_on_disconnect = False
 
     # ---------------------------------------------------------------- 읽기/쓰기
     def read(self) -> dict:

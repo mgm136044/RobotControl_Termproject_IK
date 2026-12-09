@@ -1,0 +1,546 @@
+"""손목 카메라로 큐브를 보면서 집게 위치를 고쳐 가며 내려가기 (객체 추종).
+
+원리
+- 12/08 텔레옵 25회에서, 사람이 그리퍼를 닫는 순간 손목 화면의 큐브는 항상 비슷한 자리·크기였다
+  (중심 (448, 293) px, 크기 sqrt(면적) 270 px, 640x480 기준). 이 값을 목표로 삼는다.
+- 화면에서 큐브가 목표보다 어긋난 만큼 집게를 툴 좌표계 x, y 로 옮기고, 크기가 목표에 이를 때까지 내려간다.
+- "화면 몇 px = 집게 몇 mm" 관계(J)는 실제 로봇을 조금씩 움직여 잰다: python wrist_servo.py --calib
+
+검출: YOLO 가중치(models/wrist_yolo.pt)가 있으면 YOLO, 없거나 못 찾으면 채도 마스크(cube_blobs).
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+SERVO_PATH = HERE / "data" / "wrist_servo.json"
+STEP_LOG = HERE / "data" / "servo_steps.jsonl"      # 추종 한 걸음마다 (실제 이동량, 화면 오차 변화) -> --refit 로 M 다시 맞춤
+OFFSET_LOG = HERE / "data" / "servo_offsets.jsonl"  # 큐브마다 (위 카메라 예측 위치, 추종이 끝난 위치) -> 출발 위치 미리 보정
+_K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+
+
+def cube_blobs(img, min_area=1500):
+    """채도 높은 덩어리(보라색 집게·나무 책상 제외) -> [dict(u, v, area, box=[x, y, w, h], s)] 큰 순.
+    나무 책상은 채도가 낮고(평균 S < 140) 모양이 길쭉하거나 박스를 덜 채워서 걸러진다."""
+    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
+    cool = (hsv[..., 0] > 30) & (hsv[..., 0] <= 112)       # 초록·파랑: 나무 책상(주황빛)과 헷갈릴 일이 없어 옅어도 받음 (12/09 연두 누락)
+    m = ((hsv[..., 1] > np.where(cool, 70, 120)) & (hsv[..., 2] > 70) & ~((hsv[..., 0] > 112) & (hsv[..., 0] < 172))).astype(np.uint8) * 255
+    m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_OPEN, _K), cv2.MORPH_CLOSE, _K)
+    out = []
+    for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        a = cv2.contourArea(c)
+        if a < min_area:
+            continue
+        x, y, w, hh = cv2.boundingRect(c)
+        if not 0.4 < w / hh < 2.5 or a / (w * hh) < 0.55:
+            continue
+        one = np.zeros(m.shape, np.uint8)
+        cv2.drawContours(one, [c], -1, 255, -1)
+        if cv2.mean(hsv[..., 1], one)[0] < (95 if 30 < cv2.mean(hsv[..., 0], one)[0] <= 112 else 150):
+            continue
+        M = cv2.moments(c)
+        out.append(dict(u=M["m10"] / M["m00"], v=M["m01"] / M["m00"], area=float(a), box=[x, y, w, hh],
+                        s=float(np.sqrt(a)), src="mask"))
+    return sorted(out, key=lambda d: -d["area"])
+
+
+HUE_CENTER = {"red": 0, "orange": 14, "yellow": 26, "green": 40, "blue": 105}     # OpenCV H (0~180), 손목 카메라 기준
+_HUE_NAMES = list(HUE_CENTER)
+_HUE_EDGES = [-30, 7, 20, 33, 72, 150]                   # 색 사이 경계 (빨강은 150 이상을 -30~0 으로 접음)
+
+
+def hue_class(hsv):
+    """HSV 그림 -> 화소별 색 번호 (0 빨강 ~ 4 파랑, 채도·밝기가 낮으면 -1)."""
+    h = hsv[..., 0].astype(np.int16)
+    h[h > 150] -= 180
+    cls = np.digitize(h, _HUE_EDGES[1:-1]).astype(np.int8)
+    cls[(hsv[..., 1] < 100) | (hsv[..., 2] < 60) | ((hsv[..., 0] > 118) & (hsv[..., 0] < 150))] = -1      # 보라색 집게 제외
+    return cls
+
+
+def color_blob(img, color, min_area=500, near=None):
+    """목표 색 큐브 한 개: 그 색 화소 덩어리 중 가장 큰 것(near=(u, v) 를 주면 가장 가까운 것).
+    옆에 다른 색 큐브가 붙어 있어도 갈라서 본다. -> dict(u, v, s, box, area) 또는 None"""
+    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
+    m = (hue_class(hsv) == _HUE_NAMES.index(color)).astype(np.uint8) * 255
+    m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_OPEN, _K), cv2.MORPH_CLOSE, _K)
+    best = None
+    for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        a = cv2.contourArea(c)
+        if a < min_area:
+            continue
+        M = cv2.moments(c)
+        x, y, w, hh = cv2.boundingRect(c)
+        d = dict(u=M["m10"] / M["m00"], v=M["m01"] / M["m00"], area=float(a), box=[x, y, w, hh], s=float(np.sqrt(w * hh)), src="color")
+        key = -a if near is None else np.hypot(d["u"] - near[0], d["v"] - near[1])
+        if best is None or key < best[0]:
+            best = (key, d)
+    return best[1] if best else None
+
+
+def split_by_color(img, blobs, min_part=900, min_frac=0.25):
+    """cube_blobs 결과에서, 서로 다른 색 큐브가 붙어 한 덩어리가 된 것을 색별 상자로 나눈다 (YOLO 라벨용)."""
+    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
+    cls = hue_class(hsv)
+    out = []
+    for b in blobs:
+        x, y, w, h = b["box"]
+        sub = cls[y:y + h, x:x + w]
+        parts = []
+        for k in range(5):
+            m = cv2.morphologyEx((sub == k).astype(np.uint8) * 255, cv2.MORPH_OPEN, _K)
+            cs = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+            if cs:
+                c = max(cs, key=cv2.contourArea)
+                if cv2.contourArea(c) > max(min_part, min_frac * b["area"]):
+                    bx, by, bw, bh = cv2.boundingRect(c)
+                    one = np.zeros(sub.shape, np.uint8)
+                    cv2.drawContours(one, [c], -1, 255, -1)
+                    hh = hsv[y:y + h, x:x + w, 0][one > 0].astype(float)
+                    hh[hh > 150] -= 180
+                    parts.append(dict(b, box=[x + bx, y + by, bw, bh], area=float(cv2.contourArea(c)), hue=float(np.median(hh))))
+        hues = sorted(q["hue"] for q in parts)
+        # 같은 큐브의 밝은 면·어두운 면은 색상 차이가 작다(4~6). 서로 다른 큐브일 때만(차이 9 이상) 나눔
+        out += parts if len(parts) >= 2 and min(np.diff(hues)) >= 9 else [b]
+    return out
+
+
+def _feat(box):
+    x, y, w, h = box
+    return float(x + w / 2), float(y + h / 2), float(np.sqrt(w * h))
+
+
+class WristDetector:
+    """손목 화면의 큐브 -> [dict(u, v, s, box, score, src)]. u, v = 박스 중심, s = sqrt(박스 넓이)."""
+
+    def __init__(self, weights=HERE / "models" / "wrist_yolo.pt", backend="auto", conf=0.4, verbose=True):
+        self.model, self.name, self.conf = None, "mask", conf
+        if backend in ("auto", "yolo") and Path(weights).exists():
+            try:
+                from ultralytics import YOLO
+                self.model = YOLO(str(weights))
+                self.model.predict(np.zeros((480, 640, 3), np.uint8), verbose=False, conf=conf)     # 첫 추론 지연 미리 치르기
+                self.name = "yolo"
+            except Exception as e:  # noqa: BLE001
+                if verbose:
+                    print(f"[wrist] YOLO 준비 실패 -> 채도 마스크 사용: {e}")
+        if verbose:
+            print(f"[wrist] 손목 검출기: {self.name}")
+
+    def detect(self, img):
+        if self.model is not None:
+            try:
+                r = self.model.predict(img, verbose=False, conf=self.conf)[0]
+                out = []
+                for (x1, y1, x2, y2), sc in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy()):
+                    box = [float(x1), float(y1), float(x2 - x1), float(y2 - y1)]
+                    u, v, s = _feat(box)
+                    out.append(dict(u=u, v=v, s=s, box=box, score=float(sc), src="yolo"))
+                if out:
+                    return out
+            except Exception as e:  # noqa: BLE001
+                print(f"[wrist] YOLO 추론 실패 -> 이번 프레임 마스크: {e}")
+        out = []
+        for b in cube_blobs(img):
+            u, v, s = _feat(b["box"])
+            out.append(dict(u=u, v=v, s=s, box=b["box"], score=1.0, src="mask"))
+        return out
+
+
+def load_servo():
+    return json.load(open(SERVO_PATH)) if SERVO_PATH.exists() else {}
+
+
+def save_servo(d):
+    SERVO_PATH.parent.mkdir(exist_ok=True)
+    json.dump(d, open(SERVO_PATH, "w"), indent=1)
+
+
+def fit_target(repo_id=None, cam_key="observation.images.wrist"):
+    """텔레옵 에피소드에서 '그리퍼를 닫는 순간' 손목 화면의 큐브 위치·크기 -> 추종 목표 (검출기별로 저장).
+    data/calib_points_episodes.json (calib_from_episodes.py --write) 의 집기 순간을 쓴다. 집게 기울기에 따른 변화도 함께 맞춘다."""
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    cp = json.load(open(HERE / "data" / "calib_points_episodes.json"))
+    ev = [e for e in cp["events"] if e.get("color") and "index" in e and (repo_id is None or e.get("repo") == repo_id)]
+    dss = {}
+    d = load_servo()
+    d.setdefault("target", {})
+    for backend in ("mask", "yolo"):
+        det = WristDetector(backend=backend, verbose=False)
+        if det.name != backend:
+            continue
+        F, tilt = [], []
+        for e in ev:
+            ds = dss.setdefault(e["repo"], LeRobotDataset(e["repo"]))
+            img = np.ascontiguousarray((ds[e["index"]][cam_key].permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)[:, :, ::-1])
+            b = [k for k in det.detect(img) if box_color(img, k["box"]) == e["color"]]
+            if b:
+                b = max(b, key=lambda k: k["s"])
+                F.append([b["u"], b["v"], b["s"]])
+                tilt.append(e["tilt"])
+        F, tilt = np.array(F), np.array(tilt)
+        tilt0 = float(np.median(tilt))
+        A = np.c_[tilt - tilt0, np.ones(len(tilt))]
+        keep = np.ones(len(F), bool)
+        for _ in range(2):                                   # 크게 벗어난 집기(큐브가 가려짐 등) 빼고 다시
+            co = np.linalg.lstsq(A[keep], F[keep], rcond=None)[0]
+            r = F - A @ co
+            keep = (np.abs(r) < 2.5 * r[keep].std(0)).all(1)
+        t = dict(u=float(co[1][0]), v=float(co[1][1]), s=float(co[1][2]), tilt0=tilt0, tilt_slope=[float(x) for x in co[0]],
+                 std=[float(x) for x in r[keep].std(0)], n=int(keep.sum()))
+        d["target"][backend] = t
+        print(f"목표({backend}): 기울기 {tilt0:.0f}도에서 중심 ({t['u']:.0f}, {t['v']:.0f}) 크기 {t['s']:.0f} px, 기울기 1도당 ({co[0][0]:+.2f}, {co[0][1]:+.2f}, {co[0][2]:+.2f}), "
+              f"흩어짐 ±({t['std'][0]:.0f}, {t['std'][1]:.0f}, {t['std'][2]:.0f}), 집기 {t['n']}/{len(ev)}회")
+    save_servo(d)
+
+
+def box_color(img, box):
+    """박스 가운데 부분의 색 이름 (채도 높은 픽셀의 H 중앙값을 가장 가까운 색으로)."""
+    x, y, w, h = [int(round(v)) for v in box]
+    roi = img[max(y + h // 4, 0):y + 3 * h // 4, max(x + w // 4, 0):x + 3 * w // 4]
+    if roi.size == 0:
+        return None
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV).reshape(-1, 3)
+    hsv = hsv[hsv[:, 1] > 80]
+    if len(hsv) < 20:
+        return None
+    hh = hsv[:, 0].astype(float)
+    hh[hh > 150] -= 180                                  # 빨강은 0 근처로 모음
+    med = float(np.median(hh))
+    return min(HUE_CENTER, key=lambda c: abs(med - HUE_CENTER[c]))
+
+
+def err3(b, t):
+    """목표 대비 오차 3개: 화면 좌우 px, 화면 상하 px (둘 다 목표 크기로 환산), 크기 차이(100 x ln)."""
+    k = t[2] / b["s"]
+    return np.array([(b["u"] - t[0]) * k, (b["v"] - t[1]) * k, 100.0 * np.log(t[2] / b["s"])])
+
+
+def pick_det(dets, img, t, color=None, last=None):
+    """추종할 검출 고르기: 색이 맞는 것 > 직전 위치에 가까운 것 > 목표 자리에 가까운 것."""
+    if not dets:
+        return None
+    if color:
+        same = [d for d in dets if box_color(img, d["box"]) == color]
+        if same:
+            dets = same
+        elif last is None:
+            return None                                  # 처음부터 목표 색이 안 보이면 다른 큐브를 따라가지 않음
+    if last is not None:
+        return min(dets, key=lambda d: np.hypot(d["u"] - last["u"], d["v"] - last["v"]))
+    return min(dets, key=lambda d: np.linalg.norm(err3(d, t)[:2]))
+
+
+class WristServo:
+    """run.Mover 와 함께 쓴다. descend(): 손목 화면의 큐브가 '사람이 잡던 순간'의 자리·크기가 될 때까지 고쳐 가며 접근.
+
+    카메라가 비스듬히 달려 있어 툴 x, y, z 이동이 화면 좌우·상하·크기에 섞여 나타난다 -> 3x3 관계 M 을 --calib 로 잰다.
+    """
+
+    def __init__(self, cfg, cam, det: WristDetector | None = None):
+        self.c = (cfg.get("servo") or {})
+        self.cam = cam
+        self.det = det or WristDetector(weights=HERE / self.c.get("weights", "models/wrist_yolo.pt"), backend=self.c.get("detector", "auto"))
+        d = load_servo()
+        t = (d.get("target") or {}).get(self.det.name)
+        if not t:
+            raise RuntimeError(f"추종 목표 없음({self.det.name}): python wrist_servo.py --fit-target <repo_id>")
+        self.t0 = np.array([t["u"], t["v"], t["s"]])
+        self.t = self.t0.copy()
+        self.t_slope = np.array(t.get("tilt_slope", [0, 0, 0]), float)      # 기울기 1도당 목표 변화 (텔레옵에서 맞춤)
+        self.t_tilt0 = float(t.get("tilt0", 25.0))
+        cal = (d.get("calib") or {}).get(self.det.name) or {}
+        if "M" not in cal:
+            raise RuntimeError(f"추종 보정값(3x3) 없음({self.det.name}): python wrist_servo.py --calib")
+        self.M = np.array(cal["M"], float)                   # 오차 변화 / 툴 이동(mm), 열 = 툴 x, y, z
+        self.Minv = np.linalg.inv(self.M)
+        self.log = []
+
+    def see(self, color=None, last=None, settle=None):
+        import time
+        time.sleep(self.c.get("settle_s", 0.08) if settle is None else settle)
+        img = self.cam.read(flush=self.c.get("flush", 2))
+        dets = self.det.detect(img)
+        b = pick_det(dets, img, self.t, color, last)
+        if b is None:                                        # 왜 못 봤는지 나중에 확인할 수 있게 저장
+            d = HERE / "logs" / "img"
+            d.mkdir(parents=True, exist_ok=True)
+            vis = img.copy()
+            for k in dets:
+                x, y, w, h = [int(v) for v in k["box"]]
+                cv2.rectangle(vis, (x, y), (x + w, y + h), (0, 255, 0), 2)
+                cv2.putText(vis, str(box_color(img, k["box"])), (x + 4, y + 22), 0, 0.7, (0, 255, 0), 2)
+            cv2.imwrite(str(d / f"wrist_miss_{time.strftime('%H%M%S')}_{color}.jpg"), vis)
+        return b, img
+
+    def descend(self, mv, z_min, color=None, max_iter=14, verbose=True):
+        """mv.q 에서 시작. 맞으면 True. 큐브를 못 보거나 너무 멀리 고쳐야 하면 False."""
+        gain = self.c.get("gain", 0.6)
+        tol_px, tol_s = self.c.get("tol_px", 25), self.c.get("tol_size", 7.0)
+        max_step, max_total = self.c.get("max_step_mm", 12.0), self.c.get("max_total_xy_mm", 80.0)
+        p_start = mv.tool(mv.q)
+        Tq = mv.kin.fk(mv.q)
+        tilt = float(np.degrees(np.arccos(np.clip(-Tq[2, 2], -1, 1))))
+        self.t = self.t0 + self.t_slope * (tilt - self.t_tilt0)             # 기울여 잡을수록 큐브가 화면 아래쪽에 옴
+        try:
+            import live
+            live.get().status(target=self.t.tolist())
+        except Exception:  # noqa: BLE001
+            pass
+        last = None
+        prev_e = None
+        prev = None                                          # (오차, 실제 툴 자세) 직전 값
+        for it in range(max_iter):
+            b, img = self.see(color, last)
+            if b is None:
+                if verbose:
+                    print(f"    [추종 {it}] 손목 화면에 {color or '큐브'} 없음")
+                return False
+            last = b
+            e = err3(b, self.t)
+            T_now = mv.kin.fk_motor(mv.robot.read())         # 명령이 아니라 실제로 와 있는 자세
+            if prev is not None:
+                moved = prev[1][:3, :3].T @ (T_now[:3, 3] - prev[1][:3, 3]) * 1000.0
+                with open(STEP_LOG, "a") as f:
+                    f.write(json.dumps(dict(d=moved.tolist(), de=(e - prev[0]).tolist(), color=color)) + "\n")
+            prev = (e, T_now)
+            e_use = e.copy()
+            center = np.linalg.norm(e[:2]) > self.c.get("center_first_px", 90)
+            if center:                                       # 많이 어긋났으면 다가가기보다 가운데 맞추기 먼저 (12/09 초록)
+                e_use[2] = 0.0
+            step = -(self.Minv @ e_use)                      # 목표까지 남은 이동 (툴 x, y, z mm)
+            phase = "center" if center else "approach"
+            self.log.append(dict(it=it, u=b["u"], v=b["v"], s=b["s"], e=e.tolist(), step=step.tolist()))
+            import live
+            live.get().status(status=f"servo step {it} ({phase})", line=f"servo {it}: cube ({b['u']:.0f},{b['v']:.0f}) size {b['s']:.0f} | err u {e[0]:+.0f}px v {e[1]:+.0f}px size {e[2]:+.0f}% | move x{step[0]:+.0f} y{step[1]:+.0f} z{step[2]:+.0f} mm")
+            if verbose:
+                print(f"    [추종 {it}] 큐브 ({b['u']:.0f},{b['v']:.0f}) 크기 {b['s']:.0f} | 오차 좌우 {e[0]:+.0f}px 상하 {e[1]:+.0f}px 크기 {e[2]:+.0f}% "
+                      f"-> 남은 이동 x{step[0]:+.0f} y{step[1]:+.0f} z{step[2]:+.0f} mm [{phase}]")
+            if np.linalg.norm(e[:2]) < tol_px and abs(e[2]) < tol_s:
+                mv.follow([mv.q], tol=mv.m["tol_fine"], timeout=0.5)     # 닫기 전에만 정밀 정지
+                return True
+            if prev_e is not None and float(prev_e[:2] @ e[:2]) < 0 and np.linalg.norm(e[:2]) > 0.5 * np.linalg.norm(prev_e[:2]):
+                gain *= 0.5                                  # 목표를 지나쳐 반대편으로 넘어감(진동) -> 걸음을 줄임 (12/09 빨강)
+            prev_e = e
+            step = gain * step
+            n = np.linalg.norm(step)
+            if n > max_step:
+                step *= max_step / n
+            T = mv.kin.fk(mv.q)
+            p = T[:3, 3] + T[:3, :3] @ (step / 1000.0)
+            p[2] = max(p[2], z_min)
+            if np.linalg.norm((p - p_start)[:2]) * 1000 > max_total:
+                if verbose:
+                    print(f"    [추종] 처음 위치에서 {max_total:.0f}mm 넘게 벗어남 -> 중단")
+                return False
+            path = None
+            for frac in (1.0, 0.5):                          # 벽에 걸리면 절반만 움직여 봄
+                try:
+                    p_try = T[:3, 3] + (p - T[:3, 3]) * frac
+                    path = mv.line(mv.q, p_try, step=0.005)
+                    mv.check(mv.q, path, False, "추종 이동")
+                    break
+                except Exception as ex:  # noqa: BLE001  (run.ReachError: 벽·작업 범위)
+                    path, why = None, str(ex)
+            if path is None:
+                ok = np.linalg.norm(e[:2]) < 2.0 * tol_px and abs(e[2]) < 2.0 * tol_s
+                if verbose:
+                    print(f"    [추종] 더 못 움직임 ({why}) -> " + ("지금 자리에서 집음" if ok else "포기"))
+                return ok
+            mv.follow(path, tol=self.c.get("step_tol_deg", 1.5), timeout=self.c.get("step_timeout_s", 0.8))
+        b, _ = self.see(color, last)
+        return b is not None and np.linalg.norm(err3(b, self.t)[:2]) < 1.5 * tol_px
+
+
+# ---------------------------------------------------------------- 보정 (실제 로봇을 조금씩 움직여 J, D 측정)
+def calibrate(color=None, slow=True, a_n=16):
+    import time
+
+    import yaml
+
+    import run
+    from camera import Camera
+    from detect import load_colors
+    from kinematics import SO101Kinematics
+    from robot_io import Robot
+    from walls import Walls
+    cfg = yaml.safe_load(open(HERE / "config.yaml"))
+    sc = cfg.get("servo") or {}
+    kin, walls, m = SO101Kinematics.from_config(cfg), Walls.from_config(cfg), cfg["motion"]
+    H, ccfg = np.load(HERE / "H.npy"), load_colors()
+    det = WristDetector(backend=sc.get("detector", "auto"))
+    tgt = (load_servo().get("target") or {}).get(det.name)
+    if not tgt:
+        raise SystemExit(f"먼저: python wrist_servo.py --fit-target <repo_id>  (목표 없음: {det.name})")
+    T3 = np.array([tgt["u"], tgt["v"], tgt["s"]])
+    cam = Camera(cfg["camera"]["index"], cfg["camera"]["width"], cfg["camera"]["height"])
+    wcam = Camera(cfg["camera"].get("wrist_index", "/dev/cam_wrist"), 640, 480)
+    robot = Robot(cfg["robot"]["port"], cfg["robot"]["id"])
+    robot.set_motion_params(acceleration=m.get("acceleration"), velocity=m.get("velocity"))
+    robot.torque(True)
+    mv = run.Mover(robot, kin, cfg, walls, slow=slow)
+    ok = False
+
+    state = {"color": None, "last": None}
+
+    def measure(n=3):
+        time.sleep(0.4)
+        F = []
+        for _ in range(n):
+            img = wcam.read(flush=4)
+            b = pick_det(det.detect(img), img, T3, state["color"], state["last"])
+            if b is not None:
+                state["last"] = b
+                F.append([b["u"], b["v"], b["s"]])
+        return np.median(np.array(F), axis=0) if F else None
+
+    def move_tool(d_mm):
+        T = kin.fk(mv.q)
+        p = T[:3, 3] + T[:3, :3] @ (np.asarray(d_mm, float) / 1000.0)
+        path = mv.line(mv.q, p, step=0.005)
+        mv.check(mv.q, path, False, "보정 이동")
+        mv.follow(path, tol=m["tol_fine"], timeout=1.0)
+
+    try:
+        mv.goto_motor(cfg["home_pose"], check=False)
+        dets = run.shoot(cam, H, ccfg, cfg, "servo_calib")
+        order = [color] if color else run.order_nearest(dets, (0.2, 0.0))
+        for c in order:
+            if c not in dets:
+                continue
+            x, y, yaw = dets[c]
+            try:
+                run.plan_pick(mv, mv.q, x, y, yaw)                      # 벽 검사 통과하는 큐브만
+                break
+            except run.ReachError as e:
+                print(f"  {c}: 건너뜀 - {e}")
+        else:
+            raise SystemExit("보정에 쓸 수 있는 큐브가 없음")
+        print(f"보정 대상: {c} ({x:.3f},{y:.3f})")
+        over = mv.line(mv.q, (x, y, m["z_carry"]), yaw_end=yaw, step=0.02)
+        down = mv.line(over[-1], (x, y, m["z_grasp"] + sc.get("pre_height", 0.05)), step=0.01)
+        mv.follow(over, grip=m["gripper_open"])
+        mv.follow(down, tol=m["tol_fine"])
+        state["color"] = c
+        f0 = measure()
+        if f0 is None:
+            raise SystemExit(f"손목 화면에서 {c} 큐브를 못 찾음 (위 카메라 좌표가 너무 어긋났거나 검출 실패)")
+        print(f"  시작: 큐브 ({f0[0]:.0f},{f0[1]:.0f}) 크기 {f0[2]:.0f}  (목표 ({tgt['u']:.0f},{tgt['v']:.0f}) 크기 {tgt['s']:.0f})")
+        E = lambda f: err3(dict(u=f[0], v=f[1], s=f[2]), T3)
+        rng = np.random.default_rng(0)
+        T0 = kin.fk(mv.q)
+        D, DE, pos = [], [], np.zeros(3)
+        f_prev, T_prev = f0, kin.fk_motor(robot.read())
+        for i in range(a_n):
+            tgt_p = np.clip(rng.uniform(-14, 14, 3), [-14, -14, -6], [14, 14, 14])    # 시작점 기준 툴 좌표 (mm), 아래로는 14 까지
+            move_tool((tgt_p - pos).tolist())
+            pos = tgt_p
+            f = measure(2)
+            T_now = kin.fk_motor(robot.read())
+            if f is None:
+                print(f"  {i}: 큐브를 놓침 -> 이 걸음은 버림")
+                f_prev = None
+                continue
+            if f_prev is not None:
+                D.append(T_prev[:3, :3].T @ (T_now[:3, 3] - T_prev[:3, 3]) * 1000.0)       # 실제로 움직인 양 (툴 좌표)
+                DE.append(E(f) - E(f_prev))
+            f_prev, T_prev = f, T_now
+        D, DE = np.array(D), np.array(DE)
+        M = np.linalg.lstsq(D, DE, rcond=None)[0].T
+        res = DE - D @ M.T
+        cond = np.linalg.cond(M)
+        print(f"걸음 {len(D)}개로 맞춤. 남은 오차(표준편차): 좌우 {res[:, 0].std():.0f}px 상하 {res[:, 1].std():.0f}px 크기 {res[:, 2].std():.1f}%")
+        print(f"M (오차/mm, 열 = 툴 x y z) =\n{np.round(M, 2)}\n조건수 {cond:.1f}")
+        with open(STEP_LOG, "a") as fh:
+            for dd, de in zip(D, DE):
+                fh.write(json.dumps(dict(d=dd.tolist(), de=de.tolist(), color=c, src="calib")) + "\n")
+        raw = dict(n=len(D))
+        if len(D) < 8 or cond > 40 or res[:, 0].std() > 45 or res[:, 1].std() > 45:
+            raise SystemExit("측정값이 부족하거나 맞춘 뒤 오차가 큼(추적 대상이 바뀌었을 수 있음) -> 저장 안 함")
+        d = load_servo()
+        d.setdefault("calib", {})[det.name] = dict(M=M.tolist(), raw=raw, time=time.strftime("%Y-%m-%d %H:%M"))
+        save_servo(d)
+        print(f"저장: {SERVO_PATH.relative_to(HERE)}")
+        mv.follow(mv.line(mv.q, (x, y, m["z_carry"]), step=0.01))
+        mv.goto_motor(cfg["home_pose"])
+        if cfg.get("rest_pose"):
+            mv.goto_motor(cfg["rest_pose"], check=False)
+        ok = True
+    except (run.Abort, KeyboardInterrupt, SystemExit, run.ReachError) as e:
+        print("[정지]", e)
+        mv.halt()
+    finally:
+        if not ok:
+            robot.hold_on_exit()
+            print("토크를 켠 채 종료 -> python run.py --rest")
+        robot.disconnect()
+        cam.release()
+        wcam.release()
+
+
+def refit(min_move=2.0):
+    """지금까지 쌓인 추종 걸음(실제 이동량, 화면 오차 변화)으로 M 을 다시 맞춘다."""
+    rows = [json.loads(x) for x in open(STEP_LOG)] if STEP_LOG.exists() else []
+    D = np.array([r["d"] for r in rows]); DE = np.array([r["de"] for r in rows])
+    if len(D):
+        keep = (np.linalg.norm(D, axis=1) > min_move) & (np.linalg.norm(D, axis=1) < 40) & (np.abs(DE[:, 2]) < 80)
+        D, DE = D[keep], DE[keep]
+    if len(D) < 12:
+        print(f"걸음 {len(D)}개 - 12개 이상 쌓인 뒤 다시")
+        return
+    M = np.linalg.lstsq(D, DE, rcond=None)[0].T
+    for _ in range(2):                                       # 크게 벗어난 걸음(큐브가 바뀜 등) 빼고 다시
+        r = np.linalg.norm((DE - D @ M.T) / np.array([40, 40, 8]), axis=1)
+        k = r < 2.5
+        if k.sum() >= 12:
+            M = np.linalg.lstsq(D[k], DE[k], rcond=None)[0].T
+    res = DE[k] - D[k] @ M.T
+    print(f"걸음 {int(k.sum())}/{len(D)}개로 맞춤. 남은 오차: 좌우 {res[:, 0].std():.0f}px 상하 {res[:, 1].std():.0f}px 크기 {res[:, 2].std():.1f}% | 조건수 {np.linalg.cond(M):.1f}")
+    print(np.round(M, 2))
+    d = load_servo()
+    name = "yolo" if "yolo" in (d.get("calib") or {}) else "mask"
+    d["calib"][name]["M_prev"] = d["calib"][name].get("M")
+    d["calib"][name]["M"] = M.tolist()
+    save_servo(d)
+    print("저장:", SERVO_PATH.name)
+
+
+def learned_offset(x, y, min_n=4):
+    """지난 추종들이 위 카메라 예측에서 평균적으로 얼마나 고쳤는지 (dx, dy, dz) m. 가까운 큐브의 기록에 더 큰 무게."""
+    if not OFFSET_LOG.exists():
+        return np.zeros(3)
+    R = np.array([[r["x"], r["y"], r["dx"], r["dy"], r["dz"]] for r in map(json.loads, open(OFFSET_LOG))][-60:])
+    if len(R) < min_n:
+        return np.zeros(3)
+    w = np.exp(-((R[:, 0] - x) ** 2 + (R[:, 1] - y) ** 2) / (2 * 0.08 ** 2)) + 0.05
+    return (R[:, 2:] * w[:, None]).sum(0) / w.sum()
+
+
+def log_offset(x, y, p_pred, p_final, color=None):
+    d = np.asarray(p_final) - np.asarray(p_pred)
+    with open(OFFSET_LOG, "a") as f:
+        f.write(json.dumps(dict(x=float(x), y=float(y), dx=float(d[0]), dy=float(d[1]), dz=float(d[2]), color=color)) + "\n")
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fit-target", metavar="REPO_ID", help="텔레옵 에피소드에서 추종 목표(잡는 순간 화면 위치) 추정")
+    ap.add_argument("--calib", action="store_true", help="실제 로봇을 조금씩 움직여 화면-집게 관계 측정")
+    ap.add_argument("--color", help="--calib 에 쓸 큐브 색 (기본: 가장 가까운 안전한 큐브)")
+    ap.add_argument("--fast", action="store_true", help="--calib 를 보통 속도로")
+    ap.add_argument("--refit", action="store_true", help="쌓인 추종 걸음 기록으로 화면-집게 관계(M) 다시 맞춤")
+    a = ap.parse_args()
+    if a.fit_target:
+        fit_target(None if a.fit_target == "all" else a.fit_target)
+    if a.calib:
+        calibrate(a.color, slow=not a.fast)
+    if a.refit:
+        refit()
+    if not a.fit_target and not a.calib and not a.refit:
+        print(__doc__)
+        print(json.dumps(load_servo(), indent=1)[:1200])
