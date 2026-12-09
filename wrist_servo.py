@@ -372,8 +372,13 @@ class WristServo:
         prev_e = None
         boost = 1.0
         prev = None                                          # (오차, 실제 툴 자세) 직전 값
+        import time as _time
+        self.tm = dict(see=0.0, plan=0.0, move=0.0, n=0)     # 걸음 시간 내역 (보기·계산·이동). run.py 가 '맞추기' 뒤에 출력
         for it in range(max_iter):
+            _t = _time.perf_counter()
             b, img = self.see(color, last)
+            self.tm["see"] += _time.perf_counter() - _t
+            self.tm["n"] += 1
             for _ in range(2 if it == 0 else 0):             # 첫 화면은 팔이 아직 덜 멈췄을 수 있음 (12/09: 흔들린 화면으로 3번 실패) -> 잠깐 기다려 다시 봄
                 if b is not None:
                     break
@@ -431,6 +436,7 @@ class WristServo:
             n = np.linalg.norm(step)
             if n > max_step:
                 step *= max_step / n
+            _t = _time.perf_counter()
             T = mv.kin.fk(mv.q)
             p = T[:3, 3] + T[:3, :3] @ (step / 1000.0)
             p[2] = max(p[2], z_min)
@@ -452,7 +458,10 @@ class WristServo:
                 if verbose:
                     print(f"    [추종] 더 못 움직임 ({why}) -> " + ("지금 자리에서 집음" if ok else "포기"))
                 return ok
+            self.tm["plan"] += _time.perf_counter() - _t
+            _t = _time.perf_counter()
             mv.follow(path, tol=self.c.get("step_tol_deg", 1.5), timeout=self.c.get("step_timeout_s", 0.8))
+            self.tm["move"] += _time.perf_counter() - _t
         b, _ = self.see(color, last)
         return b is not None and np.linalg.norm(err3(b, self.t)[:2]) < 1.5 * tol_px
 

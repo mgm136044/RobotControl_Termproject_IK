@@ -197,9 +197,10 @@ class Mover:
         precise = tol <= 2 * self.m["tol_fine"]            # 정밀 정지: 처짐 보정을 갱신
         t1 = time.perf_counter()
         prev = None
-        while True:
+        ref = final if precise else final + self.bias     # 허공 이동은 '보낸 명령'에 도착했는지로 판정한다.
+        while True:                                        #   (처짐 보정값이 상한 6도까지 차 있으면 명령이 목표와 6도 달라, 도착해 놓고도 3초를 다 기다렸음. 12/09 연구실)
             now = self._arm(robot.read())
-            err = float(np.abs(now - final).max())
+            err = float(np.abs(now - ref).max())
             if err < tol:
                 break
             if precise and prev is not None and float(np.abs(now - prev).max()) < 0.3:    # 멈췄는데 모자람 -> 더 민다
@@ -434,6 +435,9 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None):
             path = mv.line(mv.q, (goal[0], goal[1], m["z_grasp"] + pre), step=0.01)
         mv.follow(path, tol=sc.get("step_tol_deg", 2.5), timeout=1.0)      # 팔이 멈춘 뒤에 첫 화면을 봄
         found = servo.descend(mv, z_min, color=color)
+        st = getattr(servo, "tm", None)
+        if st and st["n"]:
+            print(f"    추종 {st['n']}걸음: 보기 {st['see']:.2f} | 계산 {st['plan']:.2f} | 이동 {st['move']:.2f} s")
         if found:
             log_offset(goal[0], goal[1], goal, mv.kin.fk_motor(mv.robot.read())[:3, 3], color)
         if not found:
