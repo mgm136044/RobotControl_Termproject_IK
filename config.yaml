@@ -34,7 +34,7 @@ servo:
   settle_s: 0.12         # 한 걸음 뒤 화면을 보기 전 대기
   flush: 4              # 버릴 카메라 프레임 수 (오래된 화면 방지)
   step_tol_deg: 1.5     # 걸음마다 이 오차 안으로 멈춘 뒤 화면을 봄 (12/09: 느슨하게 했더니 나빠짐)
-  step_timeout_s: 0.5
+  step_timeout_s: 0.6
   use_learned_offset: false  # 12/09: 켰더니 시작 위치가 틀어져 큐브가 화면 밖으로 나감. 기록은 계속 쌓음
   fallback_open_loop: false   # 추종 실패 시 위 카메라 좌표로 그냥 집을지 (false: 닫지 않고 올라감)
 

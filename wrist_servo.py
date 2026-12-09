@@ -58,7 +58,8 @@ def hue_class(hsv):
     h = hsv[..., 0].astype(np.int16)
     h[h > 150] -= 180
     cls = np.digitize(h, _HUE_EDGES[1:-1]).astype(np.int8)
-    cls[(hsv[..., 1] < 100) | (hsv[..., 2] < 60) | ((hsv[..., 0] > 118) & (hsv[..., 0] < 150))] = -1      # 보라색 집게 제외
+    smin = np.where((hsv[..., 0] > 30) & (hsv[..., 0] <= 118), 70, 120)      # 따뜻한 색은 나무 책상(채도 100~140)과 구분되게 높게
+    cls[(hsv[..., 1] < smin) | (hsv[..., 2] < 60) | ((hsv[..., 0] > 118) & (hsv[..., 0] < 150))] = -1      # 보라색 집게 제외
     return cls
 
 
@@ -77,6 +78,27 @@ def color_blob(img, color, min_area=500, near=None):
         x, y, w, hh = cv2.boundingRect(c)
         d = dict(u=M["m10"] / M["m00"], v=M["m01"] / M["m00"], area=float(a), box=[x, y, w, hh], s=float(np.sqrt(w * hh)), src="color")
         key = -a if near is None else np.hypot(d["u"] - near[0], d["v"] - near[1])
+        if best is None or key < best[0]:
+            best = (key, d)
+    return best[1] if best else None
+
+
+def target_blob(img, color, t=None, last=None, min_area=2500):
+    """추종 대상: 목표 색 화소 덩어리 (상자 중심·크기는 YOLO 상자와 같은 뜻). 옆에 다른 색 큐브가 붙어 있어도 갈라서 본다.
+    여러 개면 직전 자리(last)에, 없으면 목표 자리(t)에 가까운 것. 길쭉하거나 듬성듬성한 덩어리(책상·벽 구멍)는 뺀다."""
+    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
+    m = (hue_class(hsv) == _HUE_NAMES.index(color)).astype(np.uint8) * 255
+    m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_OPEN, _K), cv2.MORPH_CLOSE, _K)
+    best = None
+    for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        a = cv2.contourArea(c)
+        x, y, w, h = cv2.boundingRect(c)
+        if a < min_area or not 0.45 < w / h < 2.2 or a / (w * h) < 0.5:
+            continue
+        u, v, sz = _feat([x, y, w, h])
+        d = dict(u=u, v=v, s=sz, box=[float(x), float(y), float(w), float(h)], score=1.0, src="color", area=float(a))
+        ref = (last["u"], last["v"]) if last is not None else (t[0], t[1]) if t is not None else None
+        key = -a if ref is None else np.hypot(u - ref[0], v - ref[1]) - 0.3 * np.sqrt(a)      # 가깝고 큰 것
         if best is None or key < best[0]:
             best = (key, d)
     return best[1] if best else None
@@ -222,6 +244,10 @@ def err3(b, t):
 
 def pick_det(dets, img, t, color=None, last=None):
     """추종할 검출 고르기: 색이 맞는 것 > 직전 위치에 가까운 것 > 목표 자리에 가까운 것."""
+    if color:                                            # 목표 색이 정해져 있으면 그 색 덩어리를 직접 찾음 (YOLO 는 붙은 큐브를 한 상자로 묶거나 놓침, 12/09)
+        b = target_blob(img, color, t, last)
+        if b is not None and (last is None or np.hypot(b["u"] - last["u"], b["v"] - last["v"]) < 1.2 * last["s"]):
+            return b
     if not dets:
         return None
     if color:
@@ -297,6 +323,7 @@ class WristServo:
             pass
         last = None
         prev_e = None
+        boost = 1.0
         prev = None                                          # (오차, 실제 툴 자세) 직전 값
         for it in range(max_iter):
             b, img = self.see(color, last)
@@ -333,8 +360,13 @@ class WristServo:
                 return True
             if prev_e is not None and float(prev_e[:2] @ e[:2]) < 0 and np.linalg.norm(e[:2]) > 0.5 * np.linalg.norm(prev_e[:2]):
                 gain *= 0.5                                  # 목표를 지나쳐 반대편으로 넘어감(진동) -> 걸음을 줄임 (12/09 빨강)
+                boost = 1.0
+            elif prev_e is not None and float(prev_e[:2] @ e[:2]) > 0 and np.linalg.norm(e[:2]) > 0.75 * np.linalg.norm(prev_e[:2]):
+                boost = min(boost * 1.7, 4.0)                # 움직이라고 했는데 그대로 -> 작은 명령이 마찰에 묻힘. 걸음을 키움 (12/09 초록: 3~4mm 앞에서 4초 정지)
+            else:
+                boost = 1.0
             prev_e = e
-            step = gain * step
+            step = gain * boost * step
             n = np.linalg.norm(step)
             if n > max_step:
                 step *= max_step / n

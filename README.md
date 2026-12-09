@@ -4,6 +4,8 @@
 
 > `yolo-detector` 브랜치에서 추가된 것: 큐브 개체 단위 검출(같은 색 여러 개, 9개), A4 3×3 놓는 자리, 선택형 YOLO 검출기(`detector.backend: hsv | yolo | hybrid`, 기본 hsv), LeRobot 0.6.0/맥 대응, 바구니 바닥 ROI, 손목 roll 수정. 바뀐 점 요약은 [`CHANGES_yolo.md`](CHANGES_yolo.md), 사용법은 아래 [7](#7-yolo-detector-브랜치-사용법)–[9](#9-오프라인-시험)절을 보세요.
 
+> **12/09 현황**: 실물 5개 완주 최고 40.6초 (마지막 15회 중 10회 완주, 완주 중앙값 44.6초). 경과와 원인 분석은 [docs/보고서_1209.md](docs/보고서_1209.md), 실행·점검 요령은 [docs/정리_1209.md](docs/정리_1209.md).
+
 ## 파일
 | 파일 | 역할 |
 |---|---|
@@ -23,6 +25,7 @@
 | `run.py` | 메인 실행, `logs/trials.csv` 기록. 경로 스트리밍, 충돌 정지, `--rest` |
 | `live.py` | 실행 상황 실시간 창: 위 카메라 검출, 손목 카메라 YOLO 상자·추종 대상·목표, 단계와 큐브별 결과 |
 | `wrist_servo.py` | 손목 카메라 추종: 큐브가 '사람이 잡던 순간'의 화면 위치·크기가 되도록 고쳐 가며 접근. `--fit-target`, `--calib`, `--refit` |
+| `basket_vision.py` | 위 카메라 화면에서 바구니 테두리를 찾아 벽 위치와 큐브 인식 영역을 매 실행마다 갱신 |
 | `walls.py` | 바구니 벽과 팔 전체(링크·그리퍼·들고 있는 큐브)의 충돌 검사 |
 | `config.yaml` | 높이, 놓는 자리, 보정값, 속도 |
 | `urdf/so101_new_calib.urdf` | TheRobotStudio SO-ARM100 저장소의 SO-101 URDF (LeRobot 새 캘리브레이션 기준) |
