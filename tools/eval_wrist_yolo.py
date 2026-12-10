@@ -2,15 +2,15 @@
 
   # 1) real autonomous-run frames from logs/video (wrist half of the recording) -> a labeled test set + review sheets
   python tools/eval_wrist_yolo.py make-video-set --videos logs/video --out datasets/wrist_runs_test --site lab
-  # 2) look at datasets/wrist_runs_test/preview/sheet_*.jpg and list bad frame ids, then
+  # 2) look at datasets/wrist_runs_test/preview/sheet_*.jpg, list bad frame ids in datasets/wrist_runs_test/reject.txt
   python tools/eval_wrist_yolo.py eval --set datasets/wrist_v3_shade:val --set datasets/wrist_v3_shade:val_shade \
-      --set datasets/wrist_runs_test:test --reject datasets/wrist_runs_test/reject.txt \
+      --set datasets/wrist_runs_test:test \
       --model old=models/wrist_yolo.pt --model new=runs/wrist/v3_shade/weights/best.pt --out eval.json
-  # 3) classroom-like check: fixed lighting conditions + replay of the servo's cube choice (pick_det, classroom
-  #    hue boundaries, shade_fill and target). --model mask=mask is the robot without YOLO.
+  # 3) classroom-like check: fixed lighting conditions + replay of the servo's cube choice (balance + pick_det with the
+  #    classroom hue boundaries, shade_fill, target and white reference). --model mask=mask is the robot without YOLO.
   IK_SITE=classroom python tools/eval_wrist_yolo.py eval --set datasets/wrist_class_runs_test:test \
-      --reject datasets/wrist_class_runs_test/reject.txt --conditions orig,dark0.6,warm20,cool20,sat0.7,shade \
-      --tracker --model mask=mask --model old=models/wrist_yolo.pt --model new=...
+      --conditions orig,dark0.6,warm20,cool20,sat0.7,shade \
+      --variants base,soft,wb,wb+soft --model mask=mask --model old=models/wrist_yolo.pt --model new=...
 
 A label matches a detection when IoU >= 0.5 (greedy, highest confidence first). Detections use conf 0.4, the value
 wrist_servo.WristDetector uses on the robot. Labels are HSV auto labels with fill_shade (see tools/wrist_shade.py),
@@ -91,10 +91,13 @@ def make_video_set(videos: Path, out: Path, every: int, site: str | None, min_sh
     print(f"시험 프레임 {n}장 -> {out}/meta.jsonl, 검수 시트 {out}/preview/ (잘못된 라벨의 번호를 reject.txt 에)")
 
 
-def load_set(spec: str, reject: set[str]) -> tuple[str, list[dict], Path]:
-    """'dir:split' -> (name, rows, dir)."""
+def load_set(spec: str) -> tuple[str, list[dict], Path]:
+    """'dir:split' -> (name, rows, dir). Frame ids listed in dir/reject.txt (reviewed bad labels) are left out;
+    ids are only unique inside one set, so each set uses its own list."""
     d, split = spec.rsplit(":", 1)
     root = Path(d)
+    rej = root / "reject.txt"
+    reject = set(rej.read_text().split()) if rej.exists() else set()
     rows = [json.loads(line) for line in open(root / "meta.jsonl")]
     rows = [r for r in rows if r["split"] == split and r.get("id") not in reject]
     return f"{root.name}:{split}", rows, root
@@ -118,15 +121,27 @@ def _jitter(wb: tuple[float, float, float] = (1.0, 1.0, 1.0), sat: float = 1.0, 
     return lambda img, boxes, rng: color_jitter(img, wb=wb, sat=sat, gain=gain)
 
 
+def _then(first, second):
+    return lambda img, boxes, rng: second(first(img, boxes, rng), boxes, rng)
+
+
 # Fixed lighting conditions (not sampled like the training augmentation). wb is (B, G, R).
 CONDITIONS = {
     "orig": lambda img, boxes, rng: img,
     "dark0.6": _jitter(gain=0.6),
+    "dark0.45": _jitter(gain=0.45),
+    "warm10": _jitter(wb=(0.9, 1.0, 1.1)),
     "warm20": _jitter(wb=(0.8, 1.0, 1.2)),
+    "cool10": _jitter(wb=(1.1, 1.0, 0.9)),
     "cool20": _jitter(wb=(1.2, 1.0, 0.8)),
     "sat0.7": _jitter(sat=0.7),
-    "shade": wsh.shade_test_variant,      # synthetic shade: same family as the training augmentation
+    "dim_warm": _jitter(wb=(0.85, 1.0, 1.15), gain=0.7),     # dim tungsten-like room light
+    "shade": wsh.shade_test_variant,                         # synthetic shade: same family as the training augmentation
+    "shade_cool": _then(wsh.shade_test_variant, _jitter(wb=(1.1, 1.0, 0.9))),
 }
+# Tracker variants: name -> (servo.yolo_gate, servo.white_balance)
+VARIANTS = {"base": ("off", False), "soft": ("soft", False), "hard": ("hard", False),
+            "wb": ("off", True), "wb+soft": ("soft", True), "wb+hard": ("hard", True)}
 
 
 def site_servo(site: str) -> dict:
@@ -141,29 +156,10 @@ def site_servo(site: str) -> dict:
     return sc
 
 
-def gated_pick(dd: list[dict], img: np.ndarray, target: list[float], color: str) -> dict | None:
-    """Hypothetical variant (not on the robot): accept the color blob only if its center lies in a detector box,
-    otherwise fall back to the detector boxes of that color (12/09 classroom: wooden desk patches pass as yellow)."""
-    import wrist_servo as ws
-    b = ws.target_blob(img, color, target, None)
-    if b is not None and any(d["box"][0] <= b["u"] <= d["box"][0] + d["box"][2] and
-                             d["box"][1] <= b["v"] <= d["box"][1] + d["box"][3] for d in dd):
-        return b
-    return _detector_pick(dd, img, target, color)
-
-
-def _detector_pick(dd: list[dict], img: np.ndarray, target: list[float], color: str) -> dict | None:
-    import wrist_servo as ws
-    same = [d for d in dd if ws.box_color(img, d["box"]) == color]
-    return min(same, key=lambda d: np.linalg.norm(ws.err3(d, target)[:2])) if same else None
-
-
-def track(img: np.ndarray, dets: list[tuple[list[float], float]], labels: list[dict], target: list[float],
-          src: str, gate: bool = False) -> list[tuple[str, bool, float | None, bool]]:
-    """Replay the servo's choice (wrist_servo.pick_det, first step) for every colored cube in the frame.
-
-    gate=True replays gated_pick instead. -> [(color, found the right cube, chosen size / label size, used detector)].
-    """
+def track(cimg: np.ndarray, dets: list[tuple[list[float], float]], labels: list[dict], target: list[float],
+          src: str, gate: str) -> list[tuple[str, bool, float | None, bool]]:
+    """Replay the servo's first choice as WristServo.see() does it (cimg = frame for color decisions, already
+    balanced) for every colored cube. -> [(color, found the right cube, chosen size / label size, used detector)]."""
     import wrist_servo as ws
     dd = []
     for b, c in dets:
@@ -174,7 +170,7 @@ def track(img: np.ndarray, dets: list[tuple[list[float], float]], labels: list[d
         color = lab.get("color")
         if color not in COLORS:
             continue
-        b = gated_pick(dd, img, target, color) if gate else ws.pick_det(dd, img, target, color=color)
+        b = ws.pick_det(dd, cimg, target, color=color, gate=gate)
         if b is None:
             out.append((color, False, None, False))
             continue
@@ -210,28 +206,14 @@ def center(box: list[float]) -> np.ndarray:
     return np.array([box[0] + box[2] / 2, box[1] + box[3] / 2])
 
 
-def evaluate(imgs: list[np.ndarray], rows: list[dict], model, color_check: bool, target: list[float] | None,
-             gate: bool = False) -> dict:
+def evaluate(imgs: list[np.ndarray], rows: list[dict], preds: list, color_check: bool) -> dict:
+    """Detection metrics against the labels."""
     import wrist_servo as ws
-    preds = predict(model, imgs)
     per = {c: dict(n=0, hit=0, ratio=[], cerr=[]) for c in COLORS + ("unknown",)}
-    trk = {c: dict(n=0, hit=0, ratio=[], fallback=0) for c in COLORS}
     shaded = dict(n=0, hit=0)                       # labels whose box fill_shade grew (real shaded side faces)
-    bright = [float(cv2.cvtColor(im, cv2.COLOR_BGR2HSV)[..., 2].mean()) for im in imgs]
-    dark_cut = float(np.quantile(bright, DARK_QUANTILE)) if bright else 0.0
-    dark = dict(n=0, hit=0)                         # labels in the darkest quarter of the frames
     n_det = n_tp = color_ok = color_n = 0
-    for img, r, dets, v in zip(imgs, rows, preds, bright):
+    for img, r, dets in zip(imgs, rows, preds):
         labels = r["labels"]
-        if target is not None:
-            for color, ok, ratio, fb in track(img, dets, labels, target, "mask" if model == "mask" else "yolo",
-                                              gate and model != "mask"):
-                t = trk[color]
-                t["n"] += 1
-                t["hit"] += ok
-                t["fallback"] += fb
-                if ratio is not None:
-                    t["ratio"].append(ratio)
         pairs = match(dets, labels)
         n_det += len(dets)
         n_tp += len(pairs)
@@ -239,10 +221,9 @@ def evaluate(imgs: list[np.ndarray], rows: list[dict], model, color_check: bool,
         for i, lab in enumerate(labels):
             c = per[lab.get("color") or "unknown"]
             c["n"] += 1
-            for group, on in ((shaded, lab.get("enlarged")), (dark, v <= dark_cut)):
-                if on:
-                    group["n"] += 1
-                    group["hit"] += i in hit
+            if lab.get("enlarged"):
+                shaded["n"] += 1
+                shaded["hit"] += i in hit
             if i not in hit:
                 continue
             c["hit"] += 1
@@ -255,18 +236,10 @@ def evaluate(imgs: list[np.ndarray], rows: list[dict], model, color_check: bool,
     n_lab = sum(v["n"] for v in per.values())
     res = dict(images=len(rows), labels=n_lab, detections=n_det,
                recall=round(sum(v["hit"] for v in per.values()) / max(n_lab, 1), 4),
-               precision=round(n_tp / max(n_det, 1), 4))
+               precision=round(n_tp / max(n_det, 1), 4),
+               shaded_face=dict(n=shaded["n"], recall=round(shaded["hit"] / max(shaded["n"], 1), 4)))
     if color_check:
         res["color_agree"] = round(color_ok / max(color_n, 1), 4)
-    res["shaded_face"] = dict(n=shaded["n"], recall=round(shaded["hit"] / max(shaded["n"], 1), 4))
-    res["dark_quarter"] = dict(n=dark["n"], recall=round(dark["hit"] / max(dark["n"], 1), 4), v_max=round(dark_cut, 1))
-    if target is not None:
-        n_t = sum(t["n"] for t in trk.values())
-        res["tracker"] = dict(n=n_t, found=round(sum(t["hit"] for t in trk.values()) / max(n_t, 1), 4),
-                              fallback=sum(t["fallback"] for t in trk.values()),
-                              per_color={c: dict(n=t["n"], found=round(t["hit"] / max(t["n"], 1), 4),
-                                                 size_ratio_median=round(float(np.median(t["ratio"])), 4) if t["ratio"] else None)
-                                         for c, t in trk.items() if t["n"]})
     res["per_color"] = {c: dict(n=v["n"], recall=round(v["hit"] / v["n"], 4),
                                 size_ratio_median=round(float(np.median(v["ratio"])), 4) if v["ratio"] else None,
                                 center_err_median=round(float(np.median(v["cerr"])), 4) if v["cerr"] else None)
@@ -274,23 +247,47 @@ def evaluate(imgs: list[np.ndarray], rows: list[dict], model, color_check: bool,
     return res
 
 
-def run_eval(sets: list[str], models: list[str], reject_file: str | None, out: str | None,
-             conditions: list[str], site: str, tracker: bool, gate: bool = False) -> None:
+def evaluate_tracker(imgs: list[np.ndarray], rows: list[dict], preds: list, src: str, target: list[float],
+                     variant: tuple[str, bool], wb_ref: list[float] | None) -> dict:
+    """Frames are in recording order; like WristServo, one WhiteBalancer per run video keeps its history."""
+    import wrist_color
+    gate, use_wb = variant
+    balancers: dict[str, wrist_color.WhiteBalancer] = {}
+    trk = {c: dict(n=0, hit=0, ratio=[], fallback=0) for c in COLORS}
+    for img, r, dets in zip(imgs, rows, preds):
+        bal = balancers.setdefault(r.get("source", ""), wrist_color.WhiteBalancer(wb_ref if use_wb else None))
+        for color, ok, ratio, fb in track(bal(img), dets, r["labels"], target, src, gate):
+            t = trk[color]
+            t["n"] += 1
+            t["hit"] += ok
+            t["fallback"] += fb
+            if ratio is not None:
+                t["ratio"].append(ratio)
+    n_t = sum(t["n"] for t in trk.values())
+    return dict(n=n_t, found=round(sum(t["hit"] for t in trk.values()) / max(n_t, 1), 4),
+                fallback=sum(t["fallback"] for t in trk.values()),
+                per_color={c: dict(n=t["n"], found=round(t["hit"] / max(t["n"], 1), 4),
+                                   size_ratio_median=round(float(np.median(t["ratio"])), 4) if t["ratio"] else None)
+                           for c, t in trk.items() if t["n"]})
+
+
+def run_eval(sets: list[str], models: list[str], out: str | None, conditions: list[str], site: str,
+             variants: list[str]) -> None:
     import wrist_servo as ws
     from ultralytics import YOLO
-    reject = set()
-    for f in (reject_file or "").split(","):
-        if f:
-            reject |= set(Path(f).read_text().split())
     site_servo(site)
-    targets = (ws.load_servo().get("target") or {}) if tracker else {}
+    servo = ws.load_servo()
+    targets = servo.get("target") or {}
+    wb_ref = (servo.get("wb_ref") or {}).get("bgr")
+    if any(VARIANTS[v][1] for v in variants) and wb_ref is None:
+        raise SystemExit("wb_ref 없음: 먼저 python wrist_servo.py --fit-wb all")
     loaded = {}
     for m in models:
         name, path = m.split("=", 1)
         loaded[name] = "mask" if path == "mask" else YOLO(path)
     results: dict[str, dict] = {}
     for spec in sets:
-        name, rows, root = load_set(spec, reject)
+        name, rows, root = load_set(spec)
         base = [cv2.imread(str(root / r["file"])) for r in rows]
         for cond in conditions:
             rng = np.random.default_rng(12345)
@@ -299,21 +296,16 @@ def run_eval(sets: list[str], models: list[str], reject_file: str | None, out: s
             key = f"{name}|{cond}"
             results[key] = {}
             for mn, mdl in loaded.items():
-                t = targets.get("mask" if mdl == "mask" else "yolo")
-                tgt = [t["u"], t["v"], t["s"]] if t else None
-                r = results[key][mn] = evaluate(imgs, rows, mdl, color_check, tgt)
-                if gate and mdl != "mask" and tgt:
-                    r["tracker_gated"] = evaluate(imgs, rows, mdl, False, tgt, gate=True)["tracker"]
+                preds = predict(mdl, imgs)
+                r = results[key][mn] = evaluate(imgs, rows, preds, color_check)
                 extra = f" color={r['color_agree']:.3f}" if "color_agree" in r else ""
-                extra += f" shaded={r['shaded_face']['recall']:.3f}(n{r['shaded_face']['n']})"
-                if "tracker" in r:
-                    tr = r["tracker"]
-                    gy = " ".join(f"{c}:{tr['per_color'][c]['found']:.2f}" for c in ("green", "yellow") if c in tr["per_color"])
-                    extra += f" | track={tr['found']:.3f} fb={tr['fallback']} {gy}"
-                if "tracker_gated" in r:
-                    extra += f" | gated={r['tracker_gated']['found']:.3f}"
-                print(f"[{key}] {mn:>6}: imgs={r['images']} labels={r['labels']} recall={r['recall']:.3f} "
-                      f"precision={r['precision']:.3f}{extra}")
+                t = targets.get("mask" if mdl == "mask" else "yolo")
+                if t and variants:
+                    src = "mask" if mdl == "mask" else "yolo"
+                    r["tracker"] = {v: evaluate_tracker(imgs, rows, preds, src, [t["u"], t["v"], t["s"]], VARIANTS[v], wb_ref)
+                                    for v in variants}
+                    extra += " | track " + " ".join(f"{v}={tr['found']:.3f}" for v, tr in r["tracker"].items())
+                print(f"[{key}] {mn:>5}: recall={r['recall']:.3f} precision={r['precision']:.3f}{extra}")
     if out:
         Path(out).write_text(json.dumps(results, indent=1, ensure_ascii=False))
         print("->", out)
@@ -330,18 +322,16 @@ def main() -> None:
     mv.add_argument("--min-sharp", type=float, default=20.0)
     ev = sub.add_parser("eval")
     ev.add_argument("--set", action="append", required=True, help="dir:split (meta.jsonl 이 있는 폴더)")
-    ev.add_argument("--model", action="append", required=True, help="name=path")
-    ev.add_argument("--reject", default=None, help="뺄 프레임 번호 파일 (쉼표로 여러 개)")
+    ev.add_argument("--model", action="append", required=True, help="name=path (path=mask: YOLO 없이 채도 마스크)")
     ev.add_argument("--out", default=None)
     ev.add_argument("--conditions", default="orig", help=f"쉼표로: {','.join(CONDITIONS)}")
-    ev.add_argument("--site", default="classroom", help="손목 색 경계·shade_fill·추종 목표를 읽을 장소")
-    ev.add_argument("--tracker", action="store_true", help="추종 코드(pick_det)가 목표 색 큐브를 고르는지도 재현")
-    ev.add_argument("--gate", action="store_true", help="가정: 색 덩어리를 YOLO 상자로 확인하는 방식도 함께 재현 (로봇 코드에는 없음)")
+    ev.add_argument("--site", default="classroom", help="손목 색 경계·shade_fill·추종 목표·흰 기준을 읽을 장소")
+    ev.add_argument("--variants", default="", help=f"추종 재현 (쉼표로): {','.join(VARIANTS)}  예) base,wb+soft")
     a = ap.parse_args()
     if a.cmd == "make-video-set":
         make_video_set(Path(a.videos), Path(a.out), a.every, a.site, a.min_sharp)
     else:
-        run_eval(a.set, a.model, a.reject, a.out, a.conditions.split(","), a.site, a.tracker, a.gate)
+        run_eval(a.set, a.model, a.out, a.conditions.split(","), a.site, [v for v in a.variants.split(",") if v])
 
 
 if __name__ == "__main__":

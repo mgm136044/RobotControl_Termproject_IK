@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 import site_paths
+import wrist_color
 
 HERE = Path(__file__).resolve().parent
 SERVO_PATH = site_paths.P("data/wrist_servo.json")
@@ -270,7 +271,7 @@ def load_servo():
 
 def save_servo(d):
     SERVO_PATH.parent.mkdir(exist_ok=True)
-    json.dump(d, open(SERVO_PATH, "w"), indent=1)
+    json.dump(d, open(SERVO_PATH, "w"), indent=1, ensure_ascii=False)
 
 
 def fit_target(repo_id=None, cam_key="observation.images.wrist"):
@@ -384,10 +385,17 @@ def inside_frac(b, t):
     return float(max(iw, 0.0) * max(ih, 0.0) / max(w * h, 1.0))
 
 
-def pick_det(dets, img, t, color=None, last=None):
-    """추종할 검출 고르기: 색이 맞는 것 > 직전 위치에 가까운 것 > 목표 자리에 가까운 것."""
+YOLO_GATE = "off"         # servo.yolo_gate: off | soft | hard (WristServo sets it)
+
+
+def pick_det(dets, img, t, color=None, last=None, gate=None):
+    """추종할 검출 고르기: 색이 맞는 것 > 직전 위치에 가까운 것 > 목표 자리에 가까운 것.
+    img 는 색 판별용 화면 (servo.white_balance 면 흰 바닥 기준으로 맞춘 화면). gate 기본값 = servo.yolo_gate"""
+    gate = YOLO_GATE if gate is None else gate
     if color:                                            # 목표 색이 정해져 있으면 그 색 덩어리를 직접 찾음 (YOLO 는 붙은 큐브를 한 상자로 묶거나 놓침, 12/09)
         b = target_blob(img, color, t, last)
+        if b is not None and wrist_color.blob_outside_cubes(b, img, dets, color, gate, box_color):
+            b = None
         if b is not None and (last is None or np.hypot(b["u"] - last["u"], b["v"] - last["v"]) < 1.2 * last["s"]):
             return b
     if not dets:
@@ -416,8 +424,9 @@ class WristServo:
     def __init__(self, cfg, cam, det: WristDetector | None = None):
         self.c = (cfg.get("servo") or {})
         self.cam = cam
-        global SIZE_FROM_AREA, SHADE_FILL
+        global SIZE_FROM_AREA, SHADE_FILL, YOLO_GATE
         SHADE_FILL = bool(self.c.get("shade_fill", False))
+        YOLO_GATE = str(self.c.get("yolo_gate", "off"))
         SIZE_FROM_AREA = float(self.c.get("size_area_k", 1.075)) if self.c.get("size_mode") == "area" else 0.0
         set_hues(self.c.get("hue_center"), self.c.get("hue_edges"))
         self.det = det or WristDetector(weights=HERE / self.c.get("weights", "models/wrist_yolo.pt"), backend=self.c.get("detector", "auto"))
@@ -432,6 +441,10 @@ class WristServo:
         cal = (d.get("calib") or {}).get(self.det.name) or {}
         if "M" not in cal:
             raise RuntimeError(f"추종 보정값(3x3) 없음({self.det.name}): python wrist_servo.py --calib")
+        wb_ref = (d.get("wb_ref") or {}).get("bgr") if self.c.get("white_balance") else None
+        if self.c.get("white_balance") and wb_ref is None:
+            print("[wrist] servo.white_balance 가 켜져 있지만 기준(wb_ref)이 없음 -> 보정 안 함: python wrist_servo.py --fit-wb all")
+        self.balance = wrist_color.WhiteBalancer(wb_ref)     # 이번 실행 동안의 흰 바닥 보정 (꺼져 있으면 화면 그대로)
         self.M = np.array(cal["M"], float)                   # 오차 변화 / 툴 이동(mm), 열 = 툴 x, y, z
         self.Minv = np.linalg.inv(self.M)
         self.log = []
@@ -443,12 +456,13 @@ class WristServo:
         if getattr(self.cam, "stale", False):                # 카메라가 멈춰 옛 화면이 온 경우: 그 화면으로 움직이지 않음 (12/09 연구실: 같은 값이 5걸음 반복)
             print("    [추종] 손목 카메라 화면이 멈춤 -> 이번 화면은 쓰지 않음")
             return None, img
-        dets = self.det.detect(img)
-        b = pick_det(dets, img, self.t, color, last)
+        dets = self.det.detect(img)                          # YOLO 는 원래 화면
+        cimg = self.balance(img)                             # 색 판별만 흰 바닥 기준으로 맞춘 화면 (평소 조명이면 그대로)
+        b = pick_det(dets, cimg, self.t, color, last)
         if b is None:                                        # 왜 못 봤는지 나중에 확인할 수 있게 저장
             d = HERE / "logs" / "img"
             d.mkdir(parents=True, exist_ok=True)
-            vis = img.copy()
+            vis = cimg.copy()
             for k in dets:
                 x, y, w, h = [int(v) for v in k["box"]]
                 cv2.rectangle(vis, (x, y), (x + w, y + h), (0, 255, 0), 2)
@@ -762,7 +776,10 @@ if __name__ == "__main__":
     ap.add_argument("--color", help="--calib 에 쓸 큐브 색 (기본: 가장 가까운 안전한 큐브)")
     ap.add_argument("--fast", action="store_true", help="--calib 를 보통 속도로")
     ap.add_argument("--refit", action="store_true", help="쌓인 추종 걸음 기록으로 화면-집게 관계(M) 다시 맞춤")
+    ap.add_argument("--fit-wb", metavar="SRC", help="servo.white_balance 기준: all(텔레옵 녹화) | REPO_ID | images(data/calib_wrist)")
     a = ap.parse_args()
+    if a.fit_wb:
+        wrist_color.fit_wb(a.fit_wb)
     if a.fit_target:
         fit_target(None if a.fit_target == "all" else a.fit_target)
     if a.fit_target_images:
@@ -771,6 +788,6 @@ if __name__ == "__main__":
         calibrate(a.color, slow=not a.fast)
     if a.refit:
         refit()
-    if not a.fit_target and not a.fit_target_images and not a.calib and not a.refit:
+    if not a.fit_target and not a.fit_target_images and not a.calib and not a.refit and not a.fit_wb:
         print(__doc__)
         print(json.dumps(load_servo(), indent=1)[:1200])

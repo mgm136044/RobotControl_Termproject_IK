@@ -21,6 +21,8 @@ camera:
 # ===== 손목 카메라 추종 (wrist_servo.py) =====
 # 큐브 위 pre_height 까지는 위 카메라 좌표로 가고, 그 뒤는 손목 화면의 큐브가 '사람이 잡던 순간의 자리·크기'가 되도록 고쳐 가며 내려감
 servo:
+  white_balance: true  # [12/11] 색 판별 전에 흰 바닥·종이 색으로 조명 색을 되돌림 (기준: data/wrist_servo.json wb_ref, python wrist_servo.py --fit-wb). 평소 조명에선 화면 그대로. 끄려면 false
+  yolo_gate: soft      # [12/11] YOLO 상자 밖의 색 덩어리(나무 책상 등)는 같은 색 YOLO 상자가 있으면 버림. off | soft | hard. 강의실 12/09 실행 영상 93장 재현: 따뜻·차가운 조명 20% 등에서 추종 성공 0.57~0.67 -> 0.9 이상
   shade_fill: true      # [12/10] 초록·노랑 큐브의 그늘진 옆면까지 상자에 포함 (빠지면 큐브가 작고 위쪽으로 측정돼 너무 다가가 건드림). 끄려면 false
   enabled: true
   detector: auto        # auto: models/wrist_yolo.pt 가 있으면 YOLO, 없으면 채도 마스크 | yolo | mask

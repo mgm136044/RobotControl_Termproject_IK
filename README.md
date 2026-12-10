@@ -158,6 +158,13 @@ python live.py                                                              # 4)
 - 새 모델은 초록·노랑의 그늘진 옆면까지 상자에 넣습니다(`servo.shade_fill: true`와 같은 기준). 그래서 3)을 하지 않으면 초록·노랑에서 목표 크기와 측정 크기의 기준이 어긋납니다.
 - 데이터·학습 다시 만들기: `tools/make_wrist_shade_dataset.py`(15에피소드 좋은 프레임 + 위 카메라 30장 + 색·그늘 증강), 비교: `tools/eval_wrist_yolo.py`.
 
+### 5-4. 조명 색이 바뀌어도 추종 색 판별 유지 (12/11, `servo.white_balance`, `servo.yolo_gate`)
+- `white_balance: true`: 색을 정하기 전에 손목 화면의 흰 바닥·종이 색을 이 장소의 평소 값(`data/wrist_servo.json`의 `wb_ref`)과 비교해 조명 색을 되돌립니다. 한 실행 동안의 중앙값을 쓰고, 평소 조명이면 화면을 그대로 씁니다. YOLO는 원래 화면을 봅니다.
+- `yolo_gate: soft`: YOLO 상자 밖에 있는 색 덩어리(나무 책상 조각 등)는 같은 색 YOLO 상자가 있으면 버립니다.
+- 기준을 다시 잴 때(카메라·조명 설정을 바꿨을 때): `python wrist_servo.py --fit-wb all`(텔레옵 녹화) 또는 `--fit-wb images`(`data/calib_wrist` 사진).
+- 끄기: `white_balance: false`, `yolo_gate: off` 이면 12/10과 같은 동작.
+- 확인(로봇 없이): `IK_SITE=classroom python tools/eval_wrist_yolo.py eval --set datasets/wrist_class_runs_test:test --conditions orig,warm20,cool20,shade --variants base,wb+soft --model new=models/wrist_yolo_v3_shade.pt`
+
 ## 6. 속도 튜닝 (정확도 확보 후)
 | 설정 | 효과 |
 |---|---|
