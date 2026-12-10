@@ -145,6 +145,19 @@ python run.py --plan-only                               # 4) 지금 장면으로
 - 12/09 실측: 카메라를 다시 맞춘 뒤에도 예전 변환은 평균 4.4cm 틀려 있었고(추종이 매번 3~4cm 를 고치느라 느렸고 벽 근처 큐브는 건너뜀), 10 에피소드로 다시 맞춰 약 7mm 가 됨. **배치를 건드렸으면 반드시 1) 을 다시 할 것.**
 - 사람은 벽에서 0.3~2.7cm 까지 붙어 집고 벽 위를 1.3~2cm 여유로 넘었다 -> `geometry.wall_clear_xy 0.02`, `wall_clear_z 0.01`.
 
+### 5-3. 손목 YOLO 그늘 강화판 (12/10 밤 연구실 학습)
+그늘에서 색이 틀어진 큐브(어두워진 빨강, 옆면이 어두운 초록·노랑)를 덜 놓치도록 색 증강으로 더 학습한 모델이 허깅페이스 `mgm136044/term-cube5-wrist-yolo`(비공개)에 `wrist_yolo_v3_shade.pt`로 있습니다. 강의실에서 바꿔 쓰는 법:
+```bash
+mv models/wrist_yolo.pt models/wrist_yolo_v2_1209.pt                      # 1) 지금 모델 보관 (되돌리기: 반대로 옮김)
+hf download mgm136044/term-cube5-wrist-yolo wrist_yolo_v3_shade.pt --local-dir models
+cp models/wrist_yolo_v3_shade.pt models/wrist_yolo.pt                      # 2) 같은 이름으로 둠
+python wrist_servo.py --fit-target all                                      # 3) 추종 목표를 새 상자 기준으로 다시 (data/wrist_servo.json)
+python live.py                                                              # 4) 손목 화면의 상자 확인
+```
+- `config.yaml`의 `servo.weights`만 바꾸면 안 됩니다. 실행(`run.py`)은 그 값을 쓰지만 `--fit-target`, `--calib`, `live.py`는 `models/wrist_yolo.pt`를 그대로 읽어 서로 다른 모델을 쓰게 됩니다.
+- 새 모델은 초록·노랑의 그늘진 옆면까지 상자에 넣습니다(`servo.shade_fill: true`와 같은 기준). 그래서 3)을 하지 않으면 초록·노랑에서 목표 크기와 측정 크기의 기준이 어긋납니다.
+- 데이터·학습 다시 만들기: `tools/make_wrist_shade_dataset.py`(15에피소드 좋은 프레임 + 위 카메라 30장 + 색·그늘 증강), 비교: `tools/eval_wrist_yolo.py`.
+
 ## 6. 속도 튜닝 (정확도 확보 후)
 | 설정 | 효과 |
 |---|---|
