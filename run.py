@@ -432,8 +432,22 @@ def lift_path(mv: Mover, q, holding, what="들어올리기"):
     raise first
 
 
+def set_pick_clear(mv: Mover, x, y):
+    """벽 가까운 큐브(geometry.near_wall_m 안)를 집을 때는 벽 수평 여유를 낮춘다 (geometry.near_wall_clear_xy).
+    12/10 평가 배치: 로봇 쪽 벽에서 3.9cm 인 큐브에서 추종이 벽 쪽으로 4mm 밖에 못 움직여 포기했다.
+    벽을 넘어 다니는 이동(transit)의 여유는 그대로다."""
+    w = mv.walls
+    g = mv.cfg.get("geometry") or {}
+    if w is None or "near_wall_clear_xy" not in g:
+        return
+    base = float(g.get("wall_clear_xy", 0.01))
+    d = float(w._dist_xy(np.array([[x, y, 0.0]]))[0])
+    w.clear_xy = float(g["near_wall_clear_xy"]) if d < g.get("near_wall_m", 0.06) else base
+
+
 def plan_pick(mv: Mover, q0, x, y, yaw, hover=False, others=()):
     """지금 자리에서 바로 큐브 위로. 낮은 곳(놓은 직후)에서 출발해 벽에 걸리면, 먼저 나르는 높이로 올라간 뒤 간다."""
+    set_pick_clear(mv, x, y)
     try:
         return _plan_pick(mv, q0, x, y, yaw, hover, others)
     except ReachError as e:
@@ -512,6 +526,7 @@ def pick(mv: Mover, plan, hover=False, servo=None, color=None, during_close=None
     """servo(WristServo)가 있으면: 큐브 위 pre_height 까지만 계획대로 내려가고, 그 뒤는 손목 카메라로 보면서 맞춘다."""
     m = mv.m
     over, down, up = plan
+    set_pick_clear(mv, *mv.tool(down[-1])[:2])            # 미리 계산한 다음 큐브 계획이 여유 값을 바꿨을 수 있음
     tm = mv.tm = {}
     t0 = time.perf_counter()
     blend = servo is not None and m.get("blend_descent")   # 큐브 위에서 멈추지 않고 바로 추종 시작 높이까지 이어서 내려감
@@ -767,6 +782,7 @@ def main():
     ap.add_argument("--plan-only", action="store_true")
     ap.add_argument("--image")
     ap.add_argument("--rest", action="store_true", help="휴식 자세로 천천히 내리고 토크 OFF")
+    ap.add_argument("--go", action="store_true", help="준비 자세에 도착하면 Enter 를 기다리지 않고 바로 시작 (타이머도 그때 시작)")
     ap.add_argument("--slow", action="store_true", help="속도·가속도 1/3 (첫 테스트용)")
     ap.add_argument("--stop-on-fail", action="store_true", help="집기 실패·건너뛴 큐브가 생기면 바로 마무리")
     ap.add_argument("--no-servo", action="store_true", help="손목 카메라 추종 끄기 (위 카메라 좌표만 사용)")
@@ -830,7 +846,10 @@ def main():
 
     try:
         mv.goto_motor(home, check=False)       # 휴식 자세 <-> home 은 가르쳐 둔 안전한 이동 (휴식 자세가 바구니 모서리 바로 옆)
-        input(">>> Enter 를 누르면 시작 (타이머 시작, Ctrl+C = 그 자리 정지)")
+        if args.go:
+            print(">>> 바로 시작 (--go: Enter 를 기다리지 않음, Ctrl+C = 그 자리 정지)")
+        else:
+            input(">>> Enter 를 누르면 시작 (타이머 시작, Ctrl+C = 그 자리 정지)")
         t0 = time.perf_counter()
         if rec is not None:
             rec.start_clock()

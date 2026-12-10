@@ -94,6 +94,46 @@ def color_blob(img, color, min_area=500, near=None):
     return best[1] if best else None
 
 
+SHADE_FILL = False        # servo.shade_fill: 초록·노랑 큐브의 그늘진 옆면까지 상자에 넣음 (WristServo 가 정함)
+# 색: (그늘 면 H 최소, H 최대, S 최소, V 최소). 12/10 손목 화면 측정: 그늘에서는 색상이 5쯤 내려가 옆 색 구간으로 넘어간다
+#   노랑 밝은 면 H 20~28 / 그늘 15~22 (주황 구간 7~20 과 겹침),  초록 밝은 면 30~37 / 그늘 22~36 (노랑 구간 20~33 과 겹침)
+_SHADE = {"green": (22, 36, 35, 40), "yellow": (15, 24, 60, 50)}
+_SHADE_VMAX = 140         # 그늘 면만 (밝은 면은 옆에 붙은 주황·노랑 큐브일 수 있음)
+
+
+def fill_shade(hsv, cls, core, box, color):
+    """밝은 색(초록·노랑) 큐브는 그늘진 옆면이 채도가 낮아 색 범위에서 빠진다 (12/10: 초록 옆면 S 62, 노랑 옆면 H 18·S 88).
+    그러면 상자가 실제보다 작고 위로 치우쳐서 추종이 큐브에 너무 다가가 건드렸다. 빨강·주황·파랑은 옆면까지 잡힌다.
+    core(목표 색 덩어리) 에 붙어 있고 상자 근처(아래로 0.6h, 옆·위로 0.15)에 있는 그늘 색 화소를 더한다.
+    -> 새 상자 [x, y, w, h] (늘어난 게 없거나 이상하면 원래 상자)"""
+    if color not in _SHADE:
+        return box
+    h0, h1, s0, v0 = _SHADE[color]
+    x, y, w, h = [int(v) for v in box]
+    H, W = cls.shape
+    xa, xb = max(0, x - int(0.15 * w)), min(W, x + w + int(0.15 * w))
+    ya, yb = max(0, y - int(0.15 * h)), min(H, y + h + int(0.6 * h))
+    sub = hsv[ya:yb, xa:xb]
+    loose = (sub[..., 0] >= h0) & (sub[..., 0] <= h1) & (sub[..., 1] >= s0) & (sub[..., 2] >= v0) & (sub[..., 2] < _SHADE_VMAX)
+    if color == "green":                               # 밝은 면도 5% 쯤은 색상 30~33 이라 노랑으로 분류됨
+        loose |= (sub[..., 0] >= 29) & (sub[..., 0] <= 33) & (sub[..., 1] >= 70)
+    m = ((core[ya:yb, xa:xb] > 0) | loose).astype(np.uint8) * 255
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, _K)
+    n, lab = cv2.connectedComponents(m)
+    if n < 2:
+        return box
+    inside = lab[max(0, y - ya):y + h - ya, max(0, x - xa):x + w - xa]
+    ids = np.bincount(inside[inside > 0].ravel(), minlength=n)
+    k = int(ids.argmax())
+    if ids[k] == 0:
+        return box
+    bx, by, bw, bh = cv2.boundingRect((lab == k).astype(np.uint8))
+    nb = [float(bx + xa), float(by + ya), float(bw), float(bh)]
+    if bw * bh < w * h or not 0.45 < bw / bh < 2.2:
+        return box
+    return nb
+
+
 SIZE_FROM_AREA = 0.0      # 0: 크기 = sqrt(상자 넓이) (원래). >0: 크기 = 이 값 x sqrt(덩어리 면적). WristServo 가 servo.size_mode 로 정함
 
 
@@ -101,7 +141,8 @@ def target_blob(img, color, t=None, last=None, min_area=2500):
     """추종 대상: 목표 색 화소 덩어리 (상자 중심·크기는 YOLO 상자와 같은 뜻). 옆에 다른 색 큐브가 붙어 있어도 갈라서 본다.
     여러 개면 직전 자리(last)에, 없으면 목표 자리(t)에 가까운 것. 길쭉하거나 듬성듬성한 덩어리(책상·벽 구멍)는 뺀다."""
     hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
-    m = (hue_class(hsv) == _HUE_NAMES.index(color)).astype(np.uint8) * 255
+    cls = hue_class(hsv)
+    m = (cls == _HUE_NAMES.index(color)).astype(np.uint8) * 255
     m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_OPEN, _K), cv2.MORPH_CLOSE, _K)
     best = None
     for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
@@ -109,6 +150,8 @@ def target_blob(img, color, t=None, last=None, min_area=2500):
         x, y, w, h = cv2.boundingRect(c)
         if a < min_area or not 0.45 < w / h < 2.2 or a / (w * h) < 0.5:
             continue
+        if SHADE_FILL:
+            x, y, w, h = fill_shade(hsv, cls, m, [x, y, w, h], color)
         u, v, sz = _feat([x, y, w, h])
         if SIZE_FROM_AREA:                                   # 돌아간 큐브는 상자가 부풀려 보임(30도: +20%) -> 면적으로 크기를 잼 (servo.size_mode: area)
             sz = SIZE_FROM_AREA * float(np.sqrt(a))
@@ -332,6 +375,15 @@ def err3(b, t):
     return np.array([(b["u"] - t[0]) * k, (b["v"] - t[1]) * k, 100.0 * np.log(t[2] / b["s"])])
 
 
+def inside_frac(b, t):
+    """큐브 상자 중 목표 상자(중심 t[0], t[1], 한 변 t[2]) 안에 들어온 넓이의 비율 (0~1)."""
+    x, y, w, h = b["box"]
+    half = t[2] / 2.0
+    iw = min(x + w, t[0] + half) - max(x, t[0] - half)
+    ih = min(y + h, t[1] + half) - max(y, t[1] - half)
+    return float(max(iw, 0.0) * max(ih, 0.0) / max(w * h, 1.0))
+
+
 def pick_det(dets, img, t, color=None, last=None):
     """추종할 검출 고르기: 색이 맞는 것 > 직전 위치에 가까운 것 > 목표 자리에 가까운 것."""
     if color:                                            # 목표 색이 정해져 있으면 그 색 덩어리를 직접 찾음 (YOLO 는 붙은 큐브를 한 상자로 묶거나 놓침, 12/09)
@@ -364,7 +416,8 @@ class WristServo:
     def __init__(self, cfg, cam, det: WristDetector | None = None):
         self.c = (cfg.get("servo") or {})
         self.cam = cam
-        global SIZE_FROM_AREA
+        global SIZE_FROM_AREA, SHADE_FILL
+        SHADE_FILL = bool(self.c.get("shade_fill", False))
         SIZE_FROM_AREA = float(self.c.get("size_area_k", 1.075)) if self.c.get("size_mode") == "area" else 0.0
         set_hues(self.c.get("hue_center"), self.c.get("hue_edges"))
         self.det = det or WristDetector(weights=HERE / self.c.get("weights", "models/wrist_yolo.pt"), backend=self.c.get("detector", "auto"))
@@ -466,7 +519,12 @@ class WristServo:
             if verbose:
                 print(f"    [추종 {it}] 큐브 ({b['u']:.0f},{b['v']:.0f}) 크기 {b['s']:.0f} | 오차 좌우 {e[0]:+.0f}px 상하 {e[1]:+.0f}px 크기 {e[2]:+.0f}% "
                       f"-> 남은 이동 x{step[0]:+.0f} y{step[1]:+.0f} z{step[2]:+.0f} mm [{phase}]")
-            if np.linalg.norm(e[:2]) < tol_px and abs(e[2]) < tol_s:
+            fr = inside_frac(b, self.t)
+            lo, hi = self.c.get("accept_size_range", [0.8, 1.2])
+            mostly_in = "accept_inside" in self.c and fr >= self.c["accept_inside"] and lo <= b["s"] / self.t[2] <= hi
+            if mostly_in and verbose and not (np.linalg.norm(e[:2]) < tol_px and abs(e[2]) < tol_s):
+                print(f"    [추종] 큐브 상자의 {fr * 100:.0f}% 가 목표 안 (크기 {b['s'] / self.t[2] * 100:.0f}%) -> 집음")
+            if mostly_in or (np.linalg.norm(e[:2]) < tol_px and abs(e[2]) < tol_s):
                 mv.follow([mv.q], tol=mv.m["tol_fine"], timeout=0.5)     # 닫기 전에만 정밀 정지
                 return True
             # 진동·정체 판정에 쓰는 벡터: 기존 방식은 화면 오차(px), lateral 방식은 남은 이동(mm. 옆 이동 단계에서는 옆 성분만)
