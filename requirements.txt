@@ -1,4 +1,6 @@
-# lerobot (>=0.3, SO-101 follower, use_degrees) 은 이미 설치된 것을 사용
-numpy
-opencv-python
-pyyaml
+# 판 번호는 연구실 로봇 PC 에서 실제로 돌린 판 (2026-12-11 확인, Python 3.12).
+# lerobot (>=0.3, SO-101 follower, use_degrees) 은 이미 설치된 것을 사용. 확인한 판: lerobot==0.6.0
+# 돌린 환경을 판까지 통째로 맞추려면 requirements-lock.txt 를 쓴다.
+numpy==2.2.6
+opencv-python==4.14.0.94
+pyyaml==6.0.3

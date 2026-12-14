@@ -35,6 +35,7 @@
 ```bash
 pip show lerobot              # 버전 확인. use_degrees 옵션이 있는 0.3 이상 필요 (0.6.0 에서 import 확인)
 pip install -r requirements.txt
+# (선택) 연구실 로봇 PC 에서 돌린 환경을 판까지 그대로: pip install -r requirements-lock.txt  (Python 3.12, CUDA 12.6 용 torch)
 # 리눅스
 ls /dev/ttyACM*               # 로봇 포트 -> config.yaml robot.port
 v4l2-ctl --list-devices       # 위 카메라 번호 -> config.yaml camera.index
