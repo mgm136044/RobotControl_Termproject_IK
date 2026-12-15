@@ -64,6 +64,8 @@ class Mover:
         self.ema_tau = float(m.get("ema_tau_s", 0.0))        # [12/15 실험] 보내는 명령을 지수이동평균으로 다듬는 시간 상수(초). 0 = 끔
         self.settle_abort = m.get("settle_abort_deg", 10)
         self.max_track = 0.0
+        self.max_speed = 0.0                               # 실제로 잰 관절 최고 속도 (deg/s, 0.1초 평균). 속도 상한을 정할 근거
+        self.max_ratio = 0.0                               # 추종 오차 / 정지 기준 의 최대 (1 에 가까우면 정지 직전)
         self.min_cross = None      # 벽 선 3cm 안을 지날 때 집게 끝의 최저 높이 (실제 관절값으로 계산, m)
         self.cross_lag = 0.0       # 그때의 명령-실제 관절 차이 최대 (도)
         # 처짐 보정: 모터 P 게인이 낮아 중력으로 2~4도 못 미친 채 멈춘다(12/09 실측). 정밀 정지 때 모자란 만큼 명령에 더한다
@@ -195,6 +197,7 @@ class Mover:
 
         t0 = time.perf_counter()
         k, bad_since = 0, None
+        hist = []                                          # (시각, 실제 관절) 최근 0.1초
         DT = self.dt
         alpha = 1.0 - math.exp(-DT / self.ema_tau) if self.ema_tau > 0 else 1.0
         gs = P[0].copy()                                   # 다듬은 명령 (지수이동평균). 가속이 바뀌는 순간과 경로의 꺾인 점을 둥글게 만든다
@@ -208,6 +211,12 @@ class Mover:
             now = self._arm(robot.read())
             err = float(np.abs(now - g).max())
             self.max_track = max(self.max_track, err)
+            self.max_ratio = max(self.max_ratio, err / (self.track_abort + self.track_gain * v_at(t)))
+            hist.append((t, now))
+            while hist[0][0] < t - 0.1:
+                hist.pop(0)
+            if t - hist[0][0] > 0.08:
+                self.max_speed = max(self.max_speed, float(np.abs(now - hist[0][1]).max()) / (t - hist[0][0]))
             if self.walls is not None:                     # 벽을 넘는 순간의 실제 높이 기록 (충돌 원인 확인용)
                 tip = kin.fk(kin.motor_to_q(dict(zip(ARM_JOINTS, now))))[:3, 3]
                 if self.walls._dist_xy(tip[None, :])[0] < 0.03 and (self.min_cross is None or tip[2] < self.min_cross):
@@ -981,13 +990,15 @@ def main():
                 dets.update({k: v for k, v in new.items() if k not in done})
         total = time.perf_counter() - t0
         mv.goto_motor(home)
-        print(f"\n===== 완료 {slot_i}/{n_target}  전체 {total:.2f}s  (최대 추종 오차 {mv.max_track:.1f}도) =====")
+        print(f"\n===== 완료 {slot_i}/{n_target}  전체 {total:.2f}s  (최대 추종 오차 {mv.max_track:.1f}도, 정지 기준의 {mv.max_ratio * 100:.0f}%, 실제 관절 최고 속도 {mv.max_speed:.0f}도/s) =====")
         if mv.late_n:
             print(f"{1 / mv.dt:.0f}Hz 경로 보내기가 10ms 넘게 늦은 횟수 {mv.late_n}번 (최대 {mv.late_max * 1000:.0f}ms)")
         if mv.min_cross is not None and mv.walls is not None:
             print(f"벽 위를 지날 때 집게 끝 최저 높이 {mv.min_cross * 1000:.0f}mm (계산값. 벽 윗면 설정 {mv.walls.top * 1000:.0f}mm, 그때 관절 뒤처짐 {mv.cross_lag:.0f}도)")
         log.log(color="TOTAL", attempt=sum(min(t, m['max_retries'] + 1) for t in tries.values()),
-                success=slot_i, elapsed_s=f"{total:.2f}")
+                success=slot_i, elapsed_s=f"{total:.2f}",
+                note=f"vmax={mv.vmax:.0f} amax={mv.amax:.0f} hz={1 / mv.dt:.0f} ema={mv.ema_tau} track={mv.max_track:.1f} ratio={mv.max_ratio:.2f} vreal={mv.max_speed:.0f} late={mv.late_n}"
+                     + (f" cross={mv.min_cross * 1000:.0f}mm" if mv.min_cross is not None else ""))
         if cfg.get("rest_pose"):
             mv.goto_motor(cfg["rest_pose"], check=False)    # 접힌 휴식 자세로 내린 뒤 토크 OFF
         finished = True
