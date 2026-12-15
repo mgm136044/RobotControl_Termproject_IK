@@ -514,6 +514,7 @@ class WristServo:
         last = None
         prev_e = None
         boost = 1.0
+        seen_prev = None                                     # 직전 걸음에서 본 (u, v, s)
         prev = None                                          # (오차, 실제 툴 자세) 직전 값
         import time as _time
         self.tm = dict(see=0.0, plan=0.0, move=0.0, n=0)     # 걸음 시간 내역 (보기·계산·이동). run.py 가 '맞추기' 뒤에 출력
@@ -568,6 +569,16 @@ class WristServo:
             if mostly_in or (np.linalg.norm(e[:2]) < tol_px and abs(e[2]) < tol_s):
                 mv.follow([mv.q], tol=mv.m["tol_fine"], timeout=0.5)     # 닫기 전에만 정밀 정지
                 return True
+            # 정체: 움직이라고 했는데 화면이 그대로이고(작은 걸음이 마찰·바닥 한계에 묻힘) 이미 끝 판정 범위(1.5 x tol_px) 안 -> 지금 집음.
+            #   12/15 빨강: (-3,-32px, +1%) 에서 4걸음 그대로 있다가 흔들려 14걸음을 다 쓰고, 결국 같은 범위 판정으로 집었다 (6.4초)
+            if self.c.get("stuck_accept") and seen_prev is not None and it >= 2 \
+                    and abs(b["u"] - seen_prev[0]) < 4 and abs(b["v"] - seen_prev[1]) < 4 and abs(b["s"] / seen_prev[2] - 1) < 0.02 \
+                    and np.linalg.norm(e[:2]) < 1.5 * tol_px and abs(e[2]) < tol_s:
+                if verbose:
+                    print("    [추종] 화면이 그대로 (걸음이 안 먹힘), 오차는 끝 판정 범위 안 -> 집음")
+                mv.follow([mv.q], tol=mv.m["tol_fine"], timeout=0.5)
+                return True
+            seen_prev = (b["u"], b["v"], b["s"])
             # 진동·정체 판정에 쓰는 벡터: 기존 방식은 화면 오차(px), lateral 방식은 남은 이동(mm. 옆 이동 단계에서는 옆 성분만)
             cmp = (step[:2].copy() if center else step.copy()) if lateral else e[:2]
             if lateral and prev_e is not None and len(prev_e) != len(cmp):

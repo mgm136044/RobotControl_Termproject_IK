@@ -23,6 +23,7 @@ camera:
 servo:
   white_balance: true  # [12/11] 색 판별 전에 흰 바닥·종이 색으로 조명 색을 되돌림 (기준: data/wrist_servo.json wb_ref, python wrist_servo.py --fit-wb). 평소 조명에선 화면 그대로. 끄려면 false
   yolo_gate: soft      # [12/11] YOLO 상자 밖의 색 덩어리(나무 책상 등)는 같은 색 YOLO 상자가 있으면 버림. off | soft | hard. 강의실 12/09 실행 영상 93장 재현: 따뜻·차가운 조명 20% 등에서 추종 성공 0.57~0.67 -> 0.9 이상
+  stuck_accept: true    # [12/15] 걸음을 보냈는데 화면이 그대로이고 오차가 끝 판정 범위(1.5 x tol_px, 크기 tol) 안이면 바로 집음. 끄려면 false
   yolo_box: true        # [12/15] 색 덩어리와 같은 큐브인 YOLO 상자가 있으면 그 상자로 중심·크기를 잼 (빨강의 어두운 옆면이 빠져 맴돌던 것). 끄려면 false
   shade_fill: true      # [12/10] 초록·노랑 큐브의 그늘진 옆면까지 상자에 포함 (빠지면 큐브가 작고 위쪽으로 측정돼 너무 다가가 건드림). 끄려면 false
   enabled: true
