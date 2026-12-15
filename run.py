@@ -34,7 +34,7 @@ from kinematics import ARM_JOINTS, SO101Kinematics
 from walls import Walls
 
 HERE = Path(__file__).resolve().parent
-DT = 0.02                 # 스트리밍 주기 (50Hz)
+DT = 0.02                 # 스트리밍 주기 기본값 (50Hz). motion.rate_hz 가 있으면 Mover.dt 가 그 값을 씀
 ABORT_HOLD_S = 0.25       # 추종 오차가 이 시간 넘게 크면 충돌로 판정
 SETTLE_GRACE_S = 0.6      # 경로가 끝난 뒤 이 시간이 지나도 settle_abort_deg 넘게 벌어져 있으면 막힘
 
@@ -60,6 +60,8 @@ class Mover:
         # 움직이는 중 허용 차이 = 기본 + 계수 x 명령 속도 (12/08 텔레옵: 빠를 때 중앙값 13도, 멈췄을 때 99% 4도)
         self.track_abort = m.get("track_abort_deg", 8)
         self.track_gain = m.get("track_abort_gain", 0.2)
+        self.dt = 1.0 / float(m.get("rate_hz", 1.0 / DT))    # [12/15 실험] 명령 보내는 주기
+        self.ema_tau = float(m.get("ema_tau_s", 0.0))        # [12/15 실험] 보내는 명령을 지수이동평균으로 다듬는 시간 상수(초). 0 = 끔
         self.settle_abort = m.get("settle_abort_deg", 10)
         self.max_track = 0.0
         self.min_cross = None      # 벽 선 3cm 안을 지날 때 집게 끝의 최저 높이 (실제 관절값으로 계산, m)
@@ -156,7 +158,7 @@ class Mover:
         return np.asarray(self.pending[-1], float) if getattr(self, "pending", None) else self.q
 
     def follow(self, qs, grip=None, tol=None, timeout=None):
-        """관절 경로(qs, rad)를 사다리꼴 속도로 50Hz 스트리밍. 추종 오차가 크게 지속되면 정지 후 Abort.
+        """관절 경로(qs, rad)를 사다리꼴 속도로 스트리밍 (기본 50Hz, motion.rate_hz). 추종 오차가 크게 지속되면 정지 후 Abort.
         미뤄 둔 경로(pending: 놓은 뒤 올라가기)가 있으면 앞에 붙여 멈추지 않고 한 번에 간다."""
         if getattr(self, "pending", None):
             qs = list(self.pending) + list(qs)
@@ -193,11 +195,15 @@ class Mover:
 
         t0 = time.perf_counter()
         k, bad_since = 0, None
+        DT = self.dt
+        alpha = 1.0 - math.exp(-DT / self.ema_tau) if self.ema_tau > 0 else 1.0
+        gs = P[0].copy()                                   # 다듬은 명령 (지수이동평균). 가속이 바뀌는 순간과 경로의 꺾인 점을 둥글게 만든다
         while True:
             t = time.perf_counter() - t0
             if t >= T:
                 break
-            g = q_at(s_at(t))
+            gs = gs + alpha * (q_at(s_at(t)) - gs)         # 끝에서는 속도가 0 으로 줄어 명령이 목표에 거의 붙는다 (남는 차이 약 amax x tau^2)
+            g = gs
             robot.write(dict(zip(ARM_JOINTS, map(float, g + self.bias))))
             now = self._arm(robot.read())
             err = float(np.abs(now - g).max())
@@ -244,7 +250,7 @@ class Mover:
             if waited > (timeout or self.m["move_timeout"]):
                 print(f"[robot] 도달 대기 시간초과 (오차 {err:.1f}도) - 계속 진행")
                 break
-            time.sleep(DT)
+            time.sleep(self.dt)
         self.q = np.asarray(qs[-1], float)
 
     def goto_motor(self, motor: dict, grip=None, check=True):
@@ -977,7 +983,7 @@ def main():
         mv.goto_motor(home)
         print(f"\n===== 완료 {slot_i}/{n_target}  전체 {total:.2f}s  (최대 추종 오차 {mv.max_track:.1f}도) =====")
         if mv.late_n:
-            print(f"50Hz 경로 보내기가 10ms 넘게 늦은 횟수 {mv.late_n}번 (최대 {mv.late_max * 1000:.0f}ms)")
+            print(f"{1 / mv.dt:.0f}Hz 경로 보내기가 10ms 넘게 늦은 횟수 {mv.late_n}번 (최대 {mv.late_max * 1000:.0f}ms)")
         if mv.min_cross is not None and mv.walls is not None:
             print(f"벽 위를 지날 때 집게 끝 최저 높이 {mv.min_cross * 1000:.0f}mm (계산값. 벽 윗면 설정 {mv.walls.top * 1000:.0f}mm, 그때 관절 뒤처짐 {mv.cross_lag:.0f}도)")
         log.log(color="TOTAL", attempt=sum(min(t, m['max_retries'] + 1) for t in tries.values()),
