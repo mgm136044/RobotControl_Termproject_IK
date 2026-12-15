@@ -211,7 +211,7 @@ class Mover:
             now = self._arm(robot.read())
             err = float(np.abs(now - g).max())
             self.max_track = max(self.max_track, err)
-            self.max_ratio = max(self.max_ratio, err / (self.track_abort + self.track_gain * v_at(t)))
+            self.max_ratio = max(self.max_ratio, err / (self.track_abort + self.track_gain * self.vmax))   # 최고 속도일 때의 기준 대비
             hist.append((t, now))
             while hist[0][0] < t - 0.1:
                 hist.pop(0)
@@ -270,6 +270,36 @@ class Mover:
 
 
 # ---------------------------------------------------------------- 로그
+def tee_console(path):
+    """print 출력을 터미널과 파일에 함께 쓴다. 파일 쓰기가 실패해도 실행은 계속."""
+    import sys
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        f = open(path, "a", buffering=1)
+    except OSError as e:
+        print("[log] 출력 파일을 못 엶:", e)
+        return
+
+    class Tee:
+        def __init__(self, a):
+            self.a = a
+
+        def write(self, x):
+            try:
+                f.write(x)
+            except Exception:  # noqa: BLE001
+                pass
+            return self.a.write(x)
+
+        def flush(self):
+            self.a.flush()
+
+        def __getattr__(self, k):
+            return getattr(self.a, k)
+
+    sys.stdout, sys.stderr = Tee(sys.stdout), Tee(sys.stderr)
+
+
 class TrialLog:
     FIELDS = ["run_id", "time", "color", "x", "y", "yaw", "attempt", "success", "elapsed_s", "note"]
 
@@ -377,6 +407,25 @@ def find_basket(img, H, cfg, ccfg, walls, cam=None):
         return walls, ccfg
 
 
+def walls_away_dir(x, y, rim, near):
+    """(x, y) 에서 near 안에 있는 모든 벽의 안쪽 법선을 (가까울수록 크게) 더한 방향. 구석 큐브는 두 벽을 함께 피한다.
+    12/15: 왼쪽 벽 7.1cm·로봇 쪽 벽 7.5cm 인 구석의 초록에서 가장 가까운 벽만 보고 골라, 카메라가 로봇 쪽 벽을 향했다. 없으면 None"""
+    P = np.asarray(rim, float)
+    c = P.mean(0)
+    P = P[np.argsort(np.arctan2(P[:, 1] - c[1], P[:, 0] - c[0]))]
+    out = np.zeros(2)
+    for i in range(len(P)):
+        a, b = P[i], P[(i + 1) % len(P)]
+        d = b - a
+        t = float(np.clip(np.dot([x, y] - a, d) / (d @ d), 0, 1))
+        dist = float(np.linalg.norm(a + t * d - [x, y]))
+        if dist <= near:
+            nrm = np.array([-d[1], d[0]]) / np.linalg.norm(d)
+            out += (nrm if np.dot(c - a, nrm) > 0 else -nrm) * (near - dist + 0.01)
+    n = float(np.linalg.norm(out))
+    return out / n if n > 1e-6 else None
+
+
 def camera_up_turns(mv: Mover, q0, x, y, z, yaw, others=()):
     """손목 90도 회전 후보(큐브는 90도 대칭)를 '손목 카메라가 위를 향하는 순'으로 정렬.
     카메라가 달린 쪽(Walls.CAM_DIR)이 위로 가면 벽·바닥에서 가장 멀고, 12/08 텔레옵도 항상 그렇게 잡았다
@@ -391,7 +440,7 @@ def camera_up_turns(mv: Mover, q0, x, y, z, yaw, others=()):
     away_n = None                                      # 벽 가까운 큐브: 손목 카메라가 벽 반대쪽(바구니 안쪽)을 향하는 방향을 먼저 (geometry.cam_away_from_wall)
     if g.get("cam_away_from_wall") and mv.walls is not None:
         rim = np.asarray(mv.walls.rim, float)
-        away_n = mv.kin.nearest_wall_normal(x, y, rim, g.get("cam_away_near_m", 0.08))
+        away_n = walls_away_dir(x, y, rim, g.get("cam_away_near_m", 0.08))
     for k in (0, 1, -1, 2, -2):
         qk = q.copy()
         qk[4] += k * math.pi / 2
@@ -825,6 +874,7 @@ def main():
     cam.start_stream(publish="top")                      # 계속 읽기 (최신 프레임 즉시 사용 + 실시간 창 live.py)
     robot = Robot(cfg["robot"]["port"], cfg["robot"]["id"])
     log = TrialLog(cfg["logging"]["trials_csv"])
+    tee_console(HERE / "logs" / "console" / f"run_{log.run_id}.log")     # 터미널 출력도 파일로 (정지·포기 이유를 나중에 확인)
     robot.set_motion_params(acceleration=m.get("acceleration"), velocity=m.get("velocity"),
                             gripper_acceleration=m.get("gripper_acceleration"))
     robot.torque(True)

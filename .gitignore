@@ -34,3 +34,4 @@ sites/*/data/calib_top/
 sites/*/data/calib_wrist/
 sites/*/logs/*
 !sites/*/logs/trials.csv
+logs/console/

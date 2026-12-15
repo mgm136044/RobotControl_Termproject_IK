@@ -95,6 +95,9 @@ def detect_pixels(img, ccfg: dict, colors=None) -> dict:
         for c in cnts:
             a = cv2.contourArea(c)
             if amin <= a <= amax and (best is None or a > best[0]):
+                (_, _), (rw, rh), _ = cv2.minAreaRect(c)      # 길쭉한 덩어리(벽 틈으로 보이는 책상 띠) 제외. 12/15: 20x150px 띠가 노랑으로 잡힘
+                if max(rw, rh) > float(ccfg.get("max_aspect", 3.0)) * max(min(rw, rh), 1.0):
+                    continue
                 if ccfg.get("floor_roi"):          # 바닥 밖(벽 구멍 등) 덩어리 제외
                     M0 = cv2.moments(c)
                     if M0["m00"] <= 0 or not in_floor(ccfg, M0["m10"] / M0["m00"], M0["m01"] / M0["m00"]):
