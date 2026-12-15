@@ -388,6 +388,32 @@ def inside_frac(b, t):
 YOLO_GATE = "off"         # servo.yolo_gate: off | soft | hard (WristServo sets it)
 
 
+YOLO_BOX = False          # servo.yolo_box: 색 덩어리와 같은 큐브인 YOLO 상자가 있으면 그 상자로 잼 (WristServo sets it)
+
+
+def snap_to_yolo(b, dets):
+    """색 덩어리(b)와 같은 큐브를 가리키는 YOLO 상자가 있으면 중심·크기를 그 상자로 바꾼다.
+    12/15: 빨강의 어두운 옆면이 색 범위에서 빠져 덩어리가 (482,258) 크기 281 로 재졌고(목표보다 위·작음) 추종이 14걸음 맴돌았다.
+    같은 화면의 YOLO(v3 그늘 강화판) 상자는 (480,298) 크기 328 로 목표 안이었다.
+    같은 큐브로 보는 조건: 덩어리 상자의 85% 이상이 YOLO 상자 안이고, YOLO 상자 넓이가 덩어리 상자의 0.9~1.6배 (붙은 큐브 두 개를 묶은 상자는 제외)."""
+    x, y, w, h = b["box"]
+    best = None
+    for d in dets:
+        if d.get("src") != "yolo":
+            continue
+        X, Y, W_, H_ = d["box"]
+        iw = min(x + w, X + W_) - max(x, X)
+        ih = min(y + h, Y + H_) - max(y, Y)
+        if iw <= 0 or ih <= 0 or iw * ih < 0.85 * w * h or not 0.9 <= (W_ * H_) / max(w * h, 1.0) <= 1.6:
+            continue
+        if best is None or W_ * H_ < best["box"][2] * best["box"][3]:
+            best = d
+    if best is None:
+        return b
+    u, v, sz = _feat(best["box"])
+    return dict(b, u=u, v=v, s=sz, box=[float(k) for k in best["box"]], src="color+yolo", blob_box=b["box"])
+
+
 def pick_det(dets, img, t, color=None, last=None, gate=None):
     """추종할 검출 고르기: 색이 맞는 것 > 직전 위치에 가까운 것 > 목표 자리에 가까운 것.
     img 는 색 판별용 화면 (servo.white_balance 면 흰 바닥 기준으로 맞춘 화면). gate 기본값 = servo.yolo_gate"""
@@ -397,7 +423,7 @@ def pick_det(dets, img, t, color=None, last=None, gate=None):
         if b is not None and wrist_color.blob_outside_cubes(b, img, dets, color, gate, box_color):
             b = None
         if b is not None and (last is None or np.hypot(b["u"] - last["u"], b["v"] - last["v"]) < 1.2 * last["s"]):
-            return b
+            return snap_to_yolo(b, dets) if YOLO_BOX else b
     if not dets:
         return None
     if color:
@@ -424,7 +450,8 @@ class WristServo:
     def __init__(self, cfg, cam, det: WristDetector | None = None):
         self.c = (cfg.get("servo") or {})
         self.cam = cam
-        global SIZE_FROM_AREA, SHADE_FILL, YOLO_GATE
+        global SIZE_FROM_AREA, SHADE_FILL, YOLO_GATE, YOLO_BOX
+        YOLO_BOX = bool(self.c.get("yolo_box", False))
         SHADE_FILL = bool(self.c.get("shade_fill", False))
         YOLO_GATE = str(self.c.get("yolo_gate", "off"))
         SIZE_FROM_AREA = float(self.c.get("size_area_k", 1.075)) if self.c.get("size_mode") == "area" else 0.0
